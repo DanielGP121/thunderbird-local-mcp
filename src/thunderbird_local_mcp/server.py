@@ -6,10 +6,10 @@ are copied into a local SQLite full-text index in the user's data folder (keep t
 cloud-synced locations). A configurable exclusion list keeps folders, senders, subjects, body
 patterns and whole conversations out of that index, so excluded mail never reaches the model. The
 only actions with an effect outside the server are compose(), reply() and forward(), which open a
-Thunderbird compose window that the user reviews and sends by hand (a reply with attachments also
-puts its text on the clipboard; they attach local files only from folders the user listed in the
-configuration), and save_attachment(), which writes an attachment into the one folder the user set
-for it.
+Thunderbird compose window that the user reviews and sends by hand (a reply with attachments is
+opened from a draft file written to the system's temporary folder; they attach local files only from
+folders the user listed in the configuration), and save_attachment(), which writes an attachment
+into the one folder the user set for it.
 
 Configuration, from the environment (both optional):
   TB_CONFIG    path to config.toml (exclusion rules, profile, Thunderbird executable);
@@ -32,6 +32,7 @@ import functools
 import hashlib
 import io
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -39,14 +40,16 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email import policy
 from email.header import decode_header, make_header
-from email.message import Message
+from email.message import EmailMessage, Message
 from email.utils import getaddresses, parsedate_to_datetime
 from html import escape as html_escape
 from html.parser import HTMLParser
@@ -1371,8 +1374,16 @@ def build_compose_spec(
 # So reply() without attachments goes through a mailto: URL instead: Thunderbird keeps its body text
 # and honours In-Reply-To and References (a draft saved from it lands in the original's
 # conversation), while ignoring attachments and not marking the original as replied. The server
-# then chooses the recipients and writes the quote itself. A reply with attachments uses the native
-# window and leaves the text on the clipboard.
+# then chooses the recipients and writes the quote itself.
+#
+# A reply with attachments is written as an unsent draft: an .eml file with "X-Unsent: 1", opened
+# with -file. Thunderbird's command-line handler opens such a file as a draft in a compose window
+# (MessengerContentHandler, Thunderbird 160), and the draft keeps everything the file holds:
+# recipients, subject, References (from which Thunderbird writes In-Reply-To when it sends), the
+# HTML body and the attached files. It is the one route that takes text and attachments together;
+# until 0.6.0 such a reply used the native window and left the text on the clipboard, where it was
+# lost as soon as anything else was copied (2026-11-30). Like the mailto: route, it does not mark
+# the original as replied.
 #
 # The quote goes in html-body, as Thunderbird's Reply button writes it: a blockquote type="cite"
 # (the coloured bar), nested once more for each quote level the original already had. Through the
@@ -1381,7 +1392,9 @@ def build_compose_spec(
 # html-body opens the window in HTML mode; Thunderbird sanitizes that HTML (no scripts, no remote
 # images), and every piece of text the server puts in it is escaped first.
 
-REPLY, REPLY_ALL, FORWARD_ATTACHED = 1, 2, 3  # nsIMsgCompType
+FORWARD_ATTACHED = 3  # nsIMsgCompType
+DRAFT_FOLDER = "thunderbird-local-mcp-drafts"  # inside the system's temporary folder
+DRAFT_MAX_AGE = 24 * 3600  # seconds; Thunderbird reads a draft file when its window opens
 
 
 def build_native_spec(
@@ -1508,6 +1521,26 @@ def quote_html(lines: list[tuple[int, str]]) -> str:
     return '<blockquote type="cite">' + "".join(out) + "</blockquote>"
 
 
+_MSG_ID = re.compile(r"[!-;=?-~]+")  # printable, without spaces and angle brackets
+
+
+def thread_headers(message_id: str, refs: list[str]) -> tuple[str, str] | None:
+    """(In-Reply-To, References) of a reply to the message, or None when it has no usable Message-ID.
+    Ids come from a third-party header, so anything that is not one plain token is left out."""
+    if not message_id or not _MSG_ID.fullmatch(message_id):
+        return None
+    chain = [r for r in refs[-20:] if _MSG_ID.fullmatch(r)] + [message_id]
+    return f"<{message_id}>", " ".join(f"<{r}>" for r in chain)
+
+
+def reply_top(text: str, header: str) -> str:
+    """The reply text and, below it, the header line of the quote, as HTML."""
+    text = text.replace("\r\n", "\n").rstrip()
+    # No raw line breaks outside the quote: Thunderbird keeps them as extra blank lines next to the <br>.
+    top = html_escape(text, quote=False).replace("\n", "<br>") + "<br><br>" if text else "<br>"
+    return top + f'<div class="moz-cite-prefix">{html_escape(header, quote=False)}<br></div>'
+
+
 def build_reply_mailto(
     to: list[str], cc: list[str], subject: str, message_id: str, refs: list[str], text: str, header: str,
     original: str, flowed: bool = False, delsp: bool = False,
@@ -1518,19 +1551,16 @@ def build_reply_mailto(
     params = [("subject", re.sub(r"[\r\n]+", " ", subject))]
     if cc:
         params.append(("cc", ",".join(cc)))
-    if message_id:
-        chain = [*refs[-20:], message_id]
-        params += [("in-reply-to", f"<{message_id}>"), ("references", " ".join(f"<{r}>" for r in chain))]
+    thread = thread_headers(message_id, refs)
+    if thread:
+        params += [("in-reply-to", thread[0]), ("references", thread[1])]
     head = "mailto:" + ",".join(quote(a, safe="@") for a in to) + "?" + "&".join(f"{k}={quote(v, safe='')}" for k, v in params)
     lines = quote_lines(original, flowed, delsp)
-    text = text.replace("\r\n", "\n").rstrip()
-    # No raw line breaks outside the quote: Thunderbird keeps them as extra blank lines next to the <br>.
-    top = html_escape(text, quote=False).replace("\n", "<br>") + "<br><br>" if text else "<br>"
-    prefix = f'<div class="moz-cite-prefix">{html_escape(header, quote=False)}<br></div>'
+    top = reply_top(text, header)
     keep = len(lines)
     while True:
         shown = lines[:keep] + ([(0, "[...]")] if keep < len(lines) else [])
-        url = head + "&html-body=" + quote(top + prefix + quote_html(shown), safe="")
+        url = head + "&html-body=" + quote(top + quote_html(shown), safe="")
         if len(url) <= MAX_COMMAND:
             return url
         if keep == 0:
@@ -1538,62 +1568,70 @@ def build_reply_mailto(
         keep = int(keep * 0.7)
 
 
-def copy_to_clipboard(text: str) -> bool:
-    """Put text on the system clipboard; False when no clipboard is reachable."""
-    try:
-        if sys.platform == "win32":
-            return _win_clipboard(text)
-        tools = [["pbcopy"]] if sys.platform == "darwin" else [
-            ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
-        for cmd in tools:
-            exe = _on_path(cmd[0], os.environ.get("PATH", ""), sys.platform)
-            if exe:
-                subprocess.run([str(exe), *cmd[1:]], input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=5, check=True,
-                               env=dict(os.environ, LANG=os.environ.get("LANG") or "en_US.UTF-8"))
-                return True
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return False
+def reply_sender(prefs: dict[str, str], found: dict) -> str:
+    """The user's own address the original was written to (or sent from), so Thunderbird picks the
+    same identity its Reply button would; empty when none matches, and the default identity is used."""
+    own = own_addresses(prefs)
+    for _, addr in getaddresses([found["to"], found["cc"], found["sender"]]):
+        if addr.strip().lower() in own:
+            return addr.strip().lower()
+    return ""
 
 
-def _win_clipboard(text: str) -> bool:
-    import ctypes
-    from ctypes import wintypes
+def build_reply_draft(
+    to: list[str], cc: list[str], subject: str, message_id: str, refs: list[str], text: str, header: str,
+    original: str, flowed: bool = False, delsp: bool = False, attachments: list[Path] | None = None,
+    sender: str = "",
+) -> bytes:
+    """An unsent draft (.eml with X-Unsent: 1) of a reply: the recipients, the threading headers, the
+    text and the quoted original as HTML (as build_reply_mailto writes them, never shortened, since a
+    file has no length limit) and the attached files."""
+    msg = EmailMessage(policy=policy.SMTP)
+    msg["X-Unsent"] = "1"
+    if sender:
+        msg["From"] = sender
+    if to:
+        msg["To"] = ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    msg["Subject"] = re.sub(r"[\r\n]+", " ", subject)
+    thread = thread_headers(message_id, refs)
+    if thread:
+        msg["In-Reply-To"], msg["References"] = thread
+    body = reply_top(text, header) + quote_html(quote_lines(original, flowed, delsp))
+    msg.set_content(
+        '<html><head><meta http-equiv="content-type" content="text/html; charset=UTF-8"></head><body>'
+        + body + "</body></html>\n", subtype="html", charset="utf-8",
+    )
+    for path in attachments or []:
+        maintype, _, subtype = (mimetypes.guess_type(path.name)[0] or "application/octet-stream").partition("/")
+        msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=path.name)
+    return msg.as_bytes()
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.GlobalAlloc.argtypes, kernel32.GlobalAlloc.restype = [wintypes.UINT, ctypes.c_size_t], wintypes.HGLOBAL
-    kernel32.GlobalLock.argtypes, kernel32.GlobalLock.restype = [wintypes.HGLOBAL], wintypes.LPVOID
-    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
-    user32.OpenClipboard.argtypes, user32.OpenClipboard.restype = [wintypes.HWND], wintypes.BOOL
-    user32.SetClipboardData.argtypes, user32.SetClipboardData.restype = [wintypes.UINT, wintypes.HANDLE], wintypes.HANDLE
-    data = (text.replace("\r\n", "\n").replace("\n", "\r\n") + "\0").encode("utf-16-le")
-    handle = kernel32.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
-    if not handle:
-        return False
-    ptr = kernel32.GlobalLock(handle)
-    if not ptr:
-        kernel32.GlobalFree(handle)
-        return False
-    ctypes.memmove(ptr, data, len(data))
-    kernel32.GlobalUnlock(handle)
-    for _ in range(20):  # another program may hold the clipboard for a moment
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.05)
-    else:
-        kernel32.GlobalFree(handle)
-        return False
-    try:
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(13, handle):  # CF_UNICODETEXT; on success the clipboard owns the memory
-            kernel32.GlobalFree(handle)
-            return False
-    finally:
-        user32.CloseClipboard()
-    return True
+
+def draft_folder() -> Path:
+    # The system's temporary folder rather than the data folder: Thunderbird has to read the file,
+    # and some MCP clients run the server inside an app package that keeps new folders under the
+    # per-user data folder to itself (seen with Claude Desktop's MSIX package on Windows, which does
+    # this with new folders in %LOCALAPPDATA% but not with its Temp folder).
+    return private_dir(Path(tempfile.gettempdir()) / DRAFT_FOLDER)
+
+
+def write_draft(data: bytes, now: float | None = None) -> Path:
+    """Write a draft file for Thunderbird to open, after deleting the ones older than a day."""
+    folder = draft_folder()
+    now = time.time() if now is None else now
+    for old in folder.glob("reply-*.eml"):
+        try:
+            if now - old.stat().st_mtime > DRAFT_MAX_AGE:
+                old.unlink()
+        except OSError:
+            pass  # already gone, or held open by another program
+    path = folder / f"reply-{datetime.fromtimestamp(now):%Y%m%d-%H%M%S}-{secrets.token_hex(4)}.eml"
+    with path.open("xb") as fh:
+        fh.write(data)
+    private_file(path)
+    return path
 
 
 def exe_candidates(platform: str = sys.platform, env=os.environ, home: Path | None = None) -> list[Path]:
@@ -1704,8 +1742,8 @@ server = MCPServer(
         "Some mail is excluded on purpose by the user's privacy filter; do not try to reach it "
         "another way. Only mail Thunderbird has already downloaded is visible. compose() opens a "
         "pre-filled Thunderbird window for a new message; reply() and forward() open a reply or forward "
-        "window for a message id (a reply with attachments leaves its text on the clipboard for the "
-        "user to paste). None of them sends; say so to the user and remind them to review the "
+        "window for a message id, with the text and any attachments already in it. None of them "
+        "sends; say so to the user and remind them to review the "
         "window. Files are attached only where the user allowed it in config.toml, and key, password "
         "and hidden files never; when an attachment is refused, pass on to the user what the error "
         "says to change instead of promising the attachment. "
@@ -2204,7 +2242,7 @@ def compose(
     )
 
 
-def _open_compose_window(exe: Path, spec: str) -> None:
+def _launch(exe: Path, *args: str) -> None:
     # Thunderbird must outlive this server and share neither its console nor its process group.
     if sys.platform == "win32":
         detach = {"creationflags": 0x00000008 | 0x00000200}  # DETACHED_PROCESS | NEW_PROCESS_GROUP
@@ -2212,10 +2250,19 @@ def _open_compose_window(exe: Path, spec: str) -> None:
         detach = {"start_new_session": True}
     # stdin/stdout/stderr must not be inherited: stdout is this server's MCP channel.
     subprocess.Popen(
-        [str(exe), "-compose", spec],
+        [str(exe), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, **detach,
     )
+
+
+def _open_compose_window(exe: Path, spec: str) -> None:
+    _launch(exe, "-compose", spec)
+
+
+def _open_draft(exe: Path, draft: Path) -> None:
+    # A file with "X-Unsent: 1" opens as a draft in a compose window, not in a message window.
+    _launch(exe, "-file", str(draft))
 
 
 def original_message_uri(idx: Index, row: sqlite3.Row) -> str:
@@ -2249,51 +2296,44 @@ def reply(id: str, body: str = "", reply_all: bool = True, attachments: list[str
     reply_all: true (default) answers the sender (or the Reply-To address) and everyone in To and
       Cc except the user's own addresses; false answers the sender only.
     attachments: absolute paths, accepted under the same rules as in compose(); never copy or move
-      a file to get around a refusal. Thunderbird only
-      takes attachments in its own reply window, which drops passed text: with attachments the text
-      goes to the user's clipboard instead, and the user pastes it above the quote (Ctrl+V).
+      a file to get around a refusal. With attachments the window opens from a draft file the server
+      writes to the system's temporary folder (deleted after a day); text, quote and recipients are
+      the same.
     """
     idx = get_index()
     idx.refresh()
     with idx.lock:
         row = idx.resolve(id)  # refuses messages the privacy filter excludes
+    files = attachments_allowed(idx, attachments)  # a refusal must come before anything is written or opened
     exe = thunderbird_exe(idx.cfg)
-    if not attachments:
-        msg, found = stored_message(idx, row, id)
-        own = own_addresses(read_mail_prefs(idx.profile))
-        to, cc = reply_recipients(found, decode_hdr(msg.get("Reply-To")), own, reply_all)
-        subject = found["subject"] if _REPLY_PREFIX.match(found["subject"] or "") else f"Re: {found['subject']}"
-        header = reply_header(idx.cfg["reply_header"], found["date"], found["sender"])
+    msg, found = stored_message(idx, row, id)
+    prefs = read_mail_prefs(idx.profile)
+    to, cc = reply_recipients(found, decode_hdr(msg.get("Reply-To")), own_addresses(prefs), reply_all)
+    subject = found["subject"] if _REPLY_PREFIX.match(found["subject"] or "") else f"Re: {found['subject']}"
+    header = reply_header(idx.cfg["reply_header"], found["date"], found["sender"])
+    if files:
+        draft = write_draft(build_reply_draft(to, cc, subject, found["message_id"], found["refs"], body, header,
+                                              found["body"], *plain_flowed(msg), attachments=files,
+                                              sender=reply_sender(prefs, found)))
+        _open_draft(exe, draft)
+        route = "draft"
+    else:
         url = build_reply_mailto(to, cc, subject, found["message_id"], found["refs"], body, header, found["body"],
                                  *plain_flowed(msg))
         _open_compose_window(exe, url)
-        audit("reply", json.dumps({"id": id, "reply_all": reply_all, "to": to, "cc": cc, "route": "mailto"},
-                                  ensure_ascii=False), "window opened")
-        return (
-            f"Opened a Thunderbird reply window for {id} with the text already in it, in the same conversation"
-            + (f", to {', '.join(to)}" if to else " (no recipient: the original was the user's own message to themselves)")
-            + (f", cc {', '.join(cc)}" if cc else "")
-            + ("" if found["message_id"] else "; the original has no Message-ID, so the reply cannot be linked to it")
-            + ". Thunderbird will not mark the original as replied. Nothing has been sent: the user reviews"
-            " the window and presses Send."
-        )
-    uri = original_message_uri(idx, row)
-    files = attachments_allowed(idx, attachments)
-    spec = build_native_spec(REPLY_ALL if reply_all else REPLY, uri, attachments=files)
-    copied = copy_to_clipboard(body) if body.strip() else None
-    _open_compose_window(exe, spec)
-    audit("reply", json.dumps({"id": id, "reply_all": reply_all, "attachments": [str(p) for p in files],
-                               "clipboard": copied, "route": "native"}, ensure_ascii=False), "window opened")
-    if copied:
-        text_note = " The reply text is on the clipboard: tell the user to paste it above the quote (Ctrl+V, Cmd+V on a Mac)."
-    elif copied is False:
-        text_note = " The text could not be put on the clipboard: give it to the user to paste above the quote."
-    else:
-        text_note = ""
+        route = "mailto"
+    audit("reply", json.dumps({"id": id, "reply_all": reply_all, "to": to, "cc": cc, "route": route,
+                               "attachments": [str(p) for p in files]}, ensure_ascii=False), "window opened")
+    linked = thread_headers(found["message_id"], found["refs"]) is not None
     return (
-        f"Opened a Thunderbird {'reply-all' if reply_all else 'reply'} window for {id}, in the same conversation"
-        + (f", attaching {', '.join(p.name for p in files)}" if files else "")
-        + "." + text_note + " Nothing has been sent: the user reviews the window and presses Send."
+        f"Opened a Thunderbird reply window for {id} with the text already in it"
+        + (f" and {', '.join(p.name for p in files)} attached" if files else "")
+        + ", in the same conversation"
+        + (f", to {', '.join(to)}" if to else " (no recipient: the original was the user's own message to themselves)")
+        + (f", cc {', '.join(cc)}" if cc else "")
+        + ("" if linked else "; the original has no usable Message-ID, so the reply cannot be linked to it")
+        + ". Thunderbird will not mark the original as replied. Nothing has been sent: the user reviews"
+        " the window and presses Send."
     )
 
 

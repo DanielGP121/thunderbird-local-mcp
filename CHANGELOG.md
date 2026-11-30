@@ -2,6 +2,15 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.7.0 (2026-11-30)
+
+- A reply with attachments now opens with the text, the quote and the files all in the window. The server writes the reply as an unsent draft (an `.eml` file with `X-Unsent: 1`, the recipients, `In-Reply-To` and `References`, an HTML body and the attachments) and opens it with `thunderbird -file`, which Thunderbird 160 opens as a draft in a compose window. Until now such a reply used Thunderbird's own reply window, which drops the text, and left the text on the clipboard, where it was lost as soon as anything else was copied.
+- Draft files go to a `thunderbird-local-mcp-drafts` folder in the system's temporary folder, not the data folder: an MCP client that runs the server inside an app package (Claude Desktop on Windows) can keep new folders under `%LOCALAPPDATA%` out of Thunderbird's sight. Drafts older than a day are deleted when the next one is written.
+- The draft's `From` is your own address that the original was sent to, so Thunderbird picks the same identity as its Reply button.
+- A reply with attachments no longer marks the original as replied, the same as a reply without them.
+- Message ids from the original that are not one plain token are left out of `In-Reply-To` and `References`.
+- The clipboard code is gone; `reply` no longer touches the clipboard.
+
 ## 0.6.0 (2026-11-26)
 
 - Attachments from any folder: `allow_any_path = true` in `[compose]` lets `compose`, `reply` and `forward` attach files from anywhere. It stays off by default, as does `attachment_dirs`.

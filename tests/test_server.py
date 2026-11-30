@@ -552,11 +552,10 @@ def test_reply_and_forward_tools():
 
     report = TMP / "outbox" / "informe final.pdf"
     launched: list[list[str]] = []
-    clipboard: list[str] = []
-    real = s.subprocess.Popen, s.thunderbird_exe, s.copy_to_clipboard
+    real = s.subprocess.Popen, s.thunderbird_exe
     s.subprocess.Popen = lambda args, **kw: launched.append(args)
     s.thunderbird_exe = lambda cfg: Path("thunderbird")
-    s.copy_to_clipboard = lambda text: clipboard.append(text) or True
+    s.tempfile.tempdir = str(TMP)  # draft files go to the test folder
     (PROFILE / "prefs.js").write_text(PREFS, encoding="utf-8")
 
     def fields() -> dict[str, str]:
@@ -576,16 +575,28 @@ def test_reply_and_forward_tools():
         assert html.startswith('Gracias, Ana.<br>Lo reviso esta semana.<br><br><div class="moz-cite-prefix">On '), html
         assert 'Ana Martínez wrote:<br></div><blockquote type="cite"><pre class="moz-quote-pre" wrap="">Hola Alex' in html, html
         assert "\n" not in html.split("<blockquote")[0], "no raw line breaks outside the quote"
-        assert clipboard == [] and "text already in it" in out and "Nothing has been sent" in out, out
+        assert "text already in it" in out and "attached" not in out and "Nothing has been sent" in out, out
         s.reply(id="INBOX#3", body="Visto.")
         q = {k: v[0] for k, v in parse_qs(urlsplit(launched[-1][2]).query).items()}
         assert q["subject"] == "Re: Revisión del informe" and q["references"] == "<m1@test> <m3@test>", q
-        s.reply(id="INBOX#1", reply_all=False, body="Va el informe.", attachments=[str(report)])
-        f = fields()
-        assert f["type"] == "1" and f["originalMsgURI"] == "imap-message://alex%40example.org@imap.example.org/INBOX#1", f
-        assert f["attachment"] == report.resolve().as_uri() and "body" not in f and clipboard == ["Va el informe."]
-        s.copy_to_clipboard = lambda text: False
-        assert "could not be put on the clipboard" in s.reply(id="INBOX#2", body="Recibido.", attachments=[str(report)])
+        # With attachments: an unsent draft file opened with -file, holding text, quote and files.
+        out = s.reply(id="INBOX#1", reply_all=False, body="Va el informe.\n<b>sin marcas</b>", attachments=[str(report)])
+        assert launched[-1][:2] == ["thunderbird", "-file"], launched[-1]
+        draft = Path(launched[-1][2])
+        assert draft.parent == TMP / s.DRAFT_FOLDER and draft.suffix == ".eml", draft
+        d = s.email.message_from_bytes(draft.read_bytes(), policy=s.policy.default)
+        assert d["X-Unsent"] == "1" and d["To"] == "ana@example.org" and d["Cc"] is None, dict(d)
+        assert d["From"] == "alex@example.org" and d["Subject"] == "Re: Revisión del informe", dict(d)
+        assert d["In-Reply-To"] == "<m1@test>" and d["References"] == "<m1@test>", dict(d)
+        html = d.get_body(("html",)).get_content()
+        assert 'Va el informe.<br>&lt;b&gt;sin marcas&lt;/b&gt;<br><br><div class="moz-cite-prefix">On ' in html, html
+        assert '<blockquote type="cite"><pre class="moz-quote-pre" wrap="">Hola Alex' in html and "<b>" not in html, html
+        (att,) = list(d.iter_attachments())
+        assert att.get_filename() == "informe final.pdf" and att.get_content() == report.read_bytes()
+        assert "text already in it and informe final.pdf attached" in out and "Nothing has been sent" in out, out
+        out = s.reply(id="INBOX#3", body="Recibido.", attachments=[str(report)])
+        d = s.email.message_from_bytes(Path(launched[-1][2]).read_bytes(), policy=s.policy.default)
+        assert d["References"] == "<m1@test> <m3@test>" and d["In-Reply-To"] == "<m3@test>", dict(d)
         out = s.forward(id="INBOX#3", to="luis@example.org", body="Te reenvío los ficheros.")
         f = fields()
         assert f["type"] == "3" and f["to"] == "luis@example.org" and f["body"] == "Te reenvío los ficheros.", f
@@ -595,16 +606,42 @@ def test_reply_and_forward_tools():
         raises(lambda: s.reply(id="INBOX#4", body="Borrador rechazado"), "privacy filter")
         raises(lambda: s.forward(id="INBOX#5", to="luis@example.org"), "privacy filter")
         raises(lambda: s.forward(id="INBOX#3", to="luis@example.org',body='x"), "not a plain email address")
+        drafts = len(list((TMP / s.DRAFT_FOLDER).glob("*.eml")))
         raises(lambda: s.reply(id="INBOX#1", attachments=[str(INBOX)]), "outside the folders")
         assert len(launched) == opened, "a refused reply or forward must not open a window"
+        assert len(list((TMP / s.DRAFT_FOLDER).glob("*.eml"))) == drafts, "a refused reply must not write a draft"
     finally:
-        s.subprocess.Popen, s.thunderbird_exe, s.copy_to_clipboard = real
+        s.subprocess.Popen, s.thunderbird_exe = real
+        s.tempfile.tempdir = None
         (PROFILE / "prefs.js").unlink(missing_ok=True)
         write_config()
     log = (Path(os.environ["TB_DATA_DIR"]) / "audit.log").read_text(encoding="utf-8")
     assert "\treply\twindow opened" in log and "\tforward\twindow opened" in log
-    for phrase in ("Gracias, Ana", "Te reenvío", "Borrador rechazado"):
+    for phrase in ("Gracias, Ana", "Te reenvío", "Borrador rechazado", "Va el informe"):
         assert phrase not in log, f"text being written reached audit.log: {phrase!r}"
+
+
+def test_reply_draft_file():
+    # Old drafts are deleted when a new one is written; ids that are not one plain token are left out
+    # of the threading headers; header text from the original cannot break a header line.
+    s.tempfile.tempdir = str(TMP / "draft_case")
+    try:
+        old = s.write_draft(b"X-Unsent: 1\r\n\r\nold\r\n")
+        stale = s.time.time() - 2 * s.DRAFT_MAX_AGE
+        os.utime(old, (stale, stale))
+        new = s.write_draft(b"X-Unsent: 1\r\n\r\nnew\r\n")
+        assert not old.exists() and new.exists() and new.parent.name == s.DRAFT_FOLDER
+    finally:
+        s.tempfile.tempdir = None
+    assert s.thread_headers("", ["m1@test"]) is None and s.thread_headers("a b@test", []) is None
+    assert s.thread_headers("m3@test", ["m1@test", "bad id@x", "x>y"]) == ("<m3@test>", "<m1@test> <m3@test>")
+    raw = s.build_reply_draft([], [], "Re: uno\r\nBcc: x@evil.test", "m1@test", [], "", "h", "Hola")
+    d = s.email.message_from_bytes(raw, policy=s.policy.default)
+    assert d["Bcc"] is None and d["To"] is None and d["Subject"] == "Re: uno Bcc: x@evil.test", dict(d)
+    assert not list(d.iter_attachments()) and d.get_content_type() == "text/html"
+    assert s.reply_sender({"mail.identity.id1.useremail": "Alex@Example.org"},
+                          {"to": "ana@example.org", "cc": "ALEX@example.org", "sender": "luis@example.org"}) == "alex@example.org"
+    assert s.reply_sender({}, {"to": "a@b.org", "cc": "", "sender": "c@d.org"}) == ""
 
 
 def test_save_attachment():
@@ -968,6 +1005,7 @@ MUTATING = [
     test_reply_recipients_and_quote,
     test_reply_quote_as_thunderbird_writes_it,
     test_reply_and_forward_tools,
+    test_reply_draft_file,
     test_save_attachment,
     test_any_path_and_secret_files,
     test_config_reload_without_restart,
