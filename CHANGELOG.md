@@ -2,6 +2,14 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.8.0 (2026-12-25)
+
+- Pictures inside the text: `compose` and `reply` take a new `images` list of file paths, and the marks `[image 1]`, `[image 2]`... in the text say where each one goes. `[image 1, 400px]` sets the width it is shown at; without it, a picture is shown at its own width up to 600 pixels. A picture without a mark goes below the text, above the quote in a reply. PNG, JPEG, GIF and WebP are accepted, up to 10 MB each.
+- The files follow the attachment rules (`attachment_dirs`, `allow_any_path`, `never_attach` and what is always refused). They must also start like a real picture, whatever their name says. The answer of the tool and `audit.log` name every embedded file, because Thunderbird does not list them in the attachment bar.
+- `compose` with pictures opens from a draft file, as `reply` with attachments already did, so it has no limit on the length of the text. Without pictures it works as before.
+- The tools now say that Thunderbird adds no automatic signature to a window opened from a draft file, and warn when the message takes more than 20 MB.
+- Marks are read only in the text the assistant writes. The same characters in the quoted original stay as text.
+
 ## 0.7.0 (2026-11-30)
 
 - A reply with attachments now opens with the text, the quote and the files all in the window. The server writes the reply as an unsent draft (an `.eml` file with `X-Unsent: 1`, the recipients, `In-Reply-To` and `References`, an HTML body and the attachments) and opens it with `thunderbird -file`, which Thunderbird 160 opens as a draft in a compose window. Until now such a reply used Thunderbird's own reply window, which drops the text, and left the text on the clipboard, where it was lost as soon as anything else was copied.

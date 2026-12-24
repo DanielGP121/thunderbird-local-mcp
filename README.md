@@ -18,8 +18,8 @@ It was written for Claude Code and should work with any MCP client that can star
 | `get_thread` | Every readable message of a conversation, oldest first | reads |
 | `read_attachment` | Text of a PDF, DOCX, XLSX or plain-text attachment | reads |
 | `save_attachment` | Saves an attachment as a file in the folder you set (see [Saving attachments](#saving-attachments)) | writes a file |
-| `compose` | Opens a pre-filled Thunderbird compose window for a new message, with attachments from folders you allow. Nothing is sent: you review it and press Send | opens a window |
-| `reply` | Opens a reply to a message with the assistant's text already in it: same conversation, original quoted, everyone in copy by default (see [Replies and forwards](#replies-and-forwards)) | opens a window (with attachments, from a draft file in the temporary folder) |
+| `compose` | Opens a pre-filled Thunderbird compose window for a new message, with attachments from folders you allow and pictures inside the text (see [Pictures inside the text](#pictures-inside-the-text)). Nothing is sent: you review it and press Send | opens a window (with pictures, from a draft file in the temporary folder) |
+| `reply` | Opens a reply to a message with the assistant's text already in it: same conversation, original quoted, everyone in copy by default, with attachments and pictures inside the text (see [Replies and forwards](#replies-and-forwards)) | opens a window (with attachments or pictures, from a draft file in the temporary folder) |
 | `forward` | Opens Thunderbird's forward window with the original attached as an `.eml` file, its attachments inside, plus your text and any files from allowed folders | opens a window |
 
 There is no tool to send, delete, move, flag or mark mail as read, so a malicious email cannot talk the assistant into doing any of that.
@@ -47,12 +47,12 @@ The price of that design: only mail with an offline copy on this computer is vis
 1. Install the command, pinned to a release:
 
    ```
-   uv tool install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.6.0
+   uv tool install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0
    ```
 
-   With pipx: `pipx install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.6.0`
+   With pipx: `pipx install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0`
 
-   Keep the `@v0.6.0`. Without it you install whatever the main branch holds that day, and an update reaches you only when you choose to install it. The [releases page](https://github.com/DanielGP121/thunderbird-local-mcp/releases) lists the versions.
+   Keep the `@v0.8.0`. Without it you install whatever the main branch holds that day, and an update reaches you only when you choose to install it. The [releases page](https://github.com/DanielGP121/thunderbird-local-mcp/releases) lists the versions.
 
 2. Create the configuration file. The command prints where it put it:
 
@@ -95,7 +95,7 @@ The price of that design: only mail with an offline copy on this computer is vis
      "mcpServers": {
        "thunderbird": {
          "command": "uvx",
-         "args": ["--from", "git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.6.0", "thunderbird-local-mcp"]
+         "args": ["--from", "git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0", "thunderbird-local-mcp"]
        }
      }
    }
@@ -112,7 +112,7 @@ Then ask things like "what arrived from the university this week?", "summarise t
 | `profile` | Thunderbird profile folder | The profile named in Thunderbird's `profiles.ini` |
 | `thunderbird_exe` | Thunderbird executable, used only by `compose` | Looked up on `PATH` and in the standard install folders |
 | `[exclude]` | The privacy filter | Ships excluding the Trash, Spam and Junk folders |
-| `[compose] attachment_dirs` | Folders `compose`, `reply` and `forward` may attach files from (see [Attachments](#attachments)) | Attachments are refused, unless `allow_any_path` is on |
+| `[compose] attachment_dirs` | Folders `compose`, `reply` and `forward` may attach files from, and `compose` and `reply` may take pictures from (see [Attachments](#attachments)) | Attachments are refused, unless `allow_any_path` is on |
 | `[compose] allow_any_path` | `true` lets them attach files from any folder, minus what is always refused | `false` |
 | `[compose] never_attach` | Folders never attached from, in either mode | Only the built-in refusals apply |
 | `[attachments] save_dir` | Folder `save_attachment` writes to (see [Saving attachments](#saving-attachments)) | Saving is refused |
@@ -180,12 +180,35 @@ If any file fails a check, no window opens, and the error says what to change. E
 
 Choose the mode with this in mind: an email can contain instructions aimed at the assistant. With `allow_any_path`, what stands between such an email and a private file is the list above, your approval of each call (keep these tools on "ask") and your look at the window before pressing Send. With `attachment_dirs`, keep the list to folders whose contents you would not mind attaching by mistake. In both modes the server cannot stop the assistant from first copying a file somewhere else with its other tools.
 
+## Pictures inside the text
+
+`compose` and `reply` can show pictures inside the message. The assistant passes the paths in `images` and writes a mark in the text where each one goes:
+
+```
+Hi Ana,
+
+This is the temperature curve:
+[image 1]
+
+And the map, smaller:
+[image 2, 400px]
+```
+
+- **Marks.** `[image 1]` is the first path of the list, `[image 2]` the second, and so on. A mark can be repeated. A picture without a mark goes below the text (in a reply, above the quote). A mark whose number is not in the list is an error, and no window opens; when no pictures were passed at all, the mark stays as text and the answer of the tool says so. Marks are read only in the text the assistant writes, never in the quoted original.
+- **Size.** A picture is shown at its own width, up to 600 pixels. A width in the mark can go from 50 to 1200. The file itself is sent as it is, neither resized nor recompressed.
+- **Formats.** PNG, JPEG, GIF and WebP, up to 10 MB each, judged by the first bytes of the file and not by its name. SVG is refused, since Thunderbird does not show it.
+- **Which files.** The rules are those of [Attachments](#attachments), so pictures are off until you allow a folder or any path.
+
+Thunderbird does not list these pictures in the attachment bar: look for them in the text. The answer of the tool and `audit.log` name each file. Photos keep the data the camera wrote in them, which can include the place where they were taken.
+
+The window opens from a draft file, like a reply with attachments (see below). Thunderbird adds no automatic signature to a window opened this way.
+
 ## Replies and forwards
 
-`reply` and `forward` take the id of a message from `search`. How each window is built depends on what Thunderbird accepts when a window is opened from outside (checked on Thunderbird 160):
+`reply` and `forward` take the id of a message from `search`. How each window is built depends on what Thunderbird accepts when a window is opened from outside (checked on Thunderbird 160 and, for pictures, 162):
 
 - **A reply opens with the assistant's text already in it**, followed by a line such as "On 25/11/2026 13:07, Ana wrote:" and the original quoted the way Thunderbird's Reply button quotes it: a coloured bar, with one more bar inside it for each earlier quote level in the text. The server sets the `In-Reply-To` and `References` headers, so the reply stays in the same conversation for you and for the people you write to. It answers the sender, or the `Reply-To` address when there is one, and by default also everyone in To and Cc minus your own addresses (read from Thunderbird's settings); ask for "sender only" to reply just to the sender. The window opens in HTML mode, the only one in which a quote can be passed to Thunderbird from outside. Two differences from Thunderbird's Reply button: an original that only has an HTML version is quoted as its text, without its formatting or the bars of earlier quotes, and the original is not marked as replied when you send.
-- **A reply with attachments opens the same way, with the files attached.** Thunderbird's own reply window takes attachments but drops any text passed to it, and the route above ignores attachments, so the server writes the whole reply (recipients, subject, `References`, text, quote and files) to an unsent draft, an `.eml` file with the header `X-Unsent: 1`, and opens it with `thunderbird -file`. Thunderbird opens such a file as a draft in a compose window. The file goes to a `thunderbird-local-mcp-drafts` folder inside the system's temporary folder, readable only by you on Linux and macOS, and is deleted the next time a reply with attachments is written a day or more later. It holds the text of your reply, the quoted original and a copy of each attached file. As with the reply without attachments, the original is not marked as replied.
+- **A reply with attachments or pictures opens the same way, with the files in it.** Thunderbird's own reply window takes attachments but drops any text passed to it, and the route above ignores attachments and drops pictures, so the server writes the whole reply (recipients, subject, `References`, text, quote and files) to an unsent draft, an `.eml` file with the header `X-Unsent: 1`, and opens it with `thunderbird -file`. Thunderbird opens such a file as a draft in a compose window. The file goes to a `thunderbird-local-mcp-drafts` folder inside the system's temporary folder, readable only by you on Linux and macOS, and is deleted the next time a draft is written a day or more later. It holds the text of your reply, the quoted original and a copy of each file. Thunderbird adds no automatic signature to this window. As with the reply without attachments, the original is not marked as replied.
 - **Forwards carry the original as an attachment.** An inline forward opened this way comes out empty, so `forward` attaches the original message as an `.eml` file, which keeps its own attachments. Your text goes in the body.
 
 The line above the quote is set by `reply_header` in the `[compose]` section of `config.toml`, with `{date}`, `{time}` and `{sender}` as placeholders. In Spanish, for example: `reply_header = 'El {date} a las {time}, {sender} escribió:'`. When the original is long, the quote is shortened so the window still opens; your text is never cut.
@@ -222,6 +245,7 @@ The assistant gets back the path and nothing of the content. Treat the file like
 | An email gets the assistant to reply to or forward a message you keep out | `reply` and `forward` refuse messages the privacy filter excludes, like the reading tools |
 | A program called `thunderbird` planted in a folder runs instead of Thunderbird | `compose` takes the executable from `thunderbird_exe`, from absolute `PATH` entries or from the standard install folders, never from the current folder; on Windows only a real `thunderbird.exe` |
 | An email gets the assistant to attach a private file | Attachments are off by default; on, they come from the folders you list or, with `allow_any_path`, from anywhere. Hidden files, the Thunderbird profile, the server's own files, credential stores, browser profiles, key and password files and your `never_attach` folders are always refused; you approve each call and see the attachments before sending |
+| A private file leaves as a picture inside the text, which the attachment bar does not list | Pictures follow the same rules as attachments and must start like a PNG, JPEG, GIF or WebP file. The server writes the HTML itself, shows each picture at least 50 pixels wide, and names every file in its answer and in `audit.log` |
 | A saved attachment overwrites a file, escapes its folder or passes for something else | `save_attachment` writes only into `save_dir`, never overwrites, reduces the sender's file name to a plain one (no folders, no disguised extensions) and marks the file as downloaded from the Internet on Windows |
 | Another account on the same computer reads the index | On Linux and macOS the data folder is `700`; on Windows it sits in your own profile |
 | A malformed attachment exhausts memory | Office files that would inflate past 200 MB and PDF pages beyond 2,000 are not read; very long HTML is cut before parsing |
@@ -274,14 +298,14 @@ The index is a single SQLite file with an FTS5 full-text table. It stores header
 
 - Only mail Thunderbird has downloaded is visible. If a recent message is missing, open Thunderbird and let it sync.
 - Maildir accounts are not supported.
-- `compose` passes the whole message on the command line, so it is limited to roughly 5,000 to 10,000 characters of text. It always starts a new conversation; use `reply` to answer.
+- `compose` without pictures passes the whole message on the command line, so it is limited to roughly 5,000 to 10,000 characters of text. It always starts a new conversation; use `reply` to answer.
 - `compose`, `reply` and `forward` need to find the Thunderbird executable. With Flatpak or an unusual install location, set `thunderbird_exe` in `config.toml`.
-- `forward`, and `reply` with attachments, build Thunderbird's internal address of the message from the account settings in `prefs.js` and the folder's name on disk. Folders whose name Thunderbird stores differently on disk (some non-ASCII IMAP names) may not be found; tested with INBOX and with folder names that contain spaces.
+- `forward` builds Thunderbird's internal address of the message from the account settings in `prefs.js` and the folder's name on disk. Folders whose name Thunderbird stores differently on disk (some non-ASCII IMAP names) may not be found; tested with INBOX and with folder names that contain spaces.
 - Attachment text is extracted from PDF, DOCX, XLSX and plain-text formats only. Scanned PDFs yield no text (there is no OCR).
 
 ## Status
 
-Version 0.6.0. The test suite (34 cases on a synthetic profile, no real mail involved) runs on Windows, Linux and macOS with Python 3.12 and 3.13.
+Version 0.8.0. The test suite (38 cases on a synthetic profile, no real mail involved) runs on Windows, Linux and macOS with Python 3.12 and 3.13.
 
 To report a security problem, see [SECURITY.md](SECURITY.md); please do not open a public issue for it.
 

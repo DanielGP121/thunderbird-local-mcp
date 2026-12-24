@@ -627,10 +627,13 @@ def test_reply_draft_file():
     s.tempfile.tempdir = str(TMP / "draft_case")
     try:
         old = s.write_draft(b"X-Unsent: 1\r\n\r\nold\r\n")
+        older = old.with_name("reply-20261130-120000-0a1b2c3d.eml")  # name used until 0.7.0
+        older.write_bytes(b"X-Unsent: 1\r\n\r\nolder\r\n")
         stale = s.time.time() - 2 * s.DRAFT_MAX_AGE
         os.utime(old, (stale, stale))
+        os.utime(older, (stale, stale))
         new = s.write_draft(b"X-Unsent: 1\r\n\r\nnew\r\n")
-        assert not old.exists() and new.exists() and new.parent.name == s.DRAFT_FOLDER
+        assert not old.exists() and not older.exists() and new.exists() and new.parent.name == s.DRAFT_FOLDER
     finally:
         s.tempfile.tempdir = None
     assert s.thread_headers("", ["m1@test"]) is None and s.thread_headers("a b@test", []) is None
@@ -642,6 +645,137 @@ def test_reply_draft_file():
     assert s.reply_sender({"mail.identity.id1.useremail": "Alex@Example.org"},
                           {"to": "ana@example.org", "cc": "ALEX@example.org", "sender": "luis@example.org"}) == "alex@example.org"
     assert s.reply_sender({}, {"to": "a@b.org", "cc": "", "sender": "c@d.org"}) == ""
+
+
+# Headers written by hand from each format's specification, all of them 480 x 240 pixels:
+# 480 = 0x01E0 and 240 = 0x00F0; WebP's extended and lossless forms store the size minus one.
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + b"\x00\x00\x01\xe0\x00\x00\x00\xf0" + b"\x08\x02\x00\x00\x00"
+PICTURES = {
+    "png": [PNG],
+    "gif": [b"GIF89a\xe0\x01\xf0\x00\x00\x00\x00", b"GIF87a\xe0\x01\xf0\x00\x00\x00\x00"],
+    "jpeg": [
+        b"\xff\xd8\xff\xe0\x00\x04ab" + b"\xff\xc0\x00\x0b\x08\x00\xf0\x01\xe0\x01\x01\x11\x00",
+        # Progressive, after a Huffman table (0xC4, not a frame header) and a padding byte.
+        b"\xff\xd8\xff\xc4\x00\x03\x00\xff" + b"\xff\xc2\x00\x0b\x08\x00\xf0\x01\xe0\x01\x01\x11\x00",
+    ],
+    "webp": [
+        b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00" + b"\x00\x00\x00\x00" + b"\xdf\x01\x00\xef\x00\x00",
+        b"RIFF\x00\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f" + b"\xdf\xc1\x3b\x00",  # 479 + 239 * 2**14
+        b"RIFF\x00\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x00\x00\x00\x9d\x01\x2a" + b"\xe0\x01\xf0\x00",
+    ],
+}
+
+
+def test_picture_headers():
+    for subtype, samples in PICTURES.items():
+        for data in samples:
+            assert s.image_info(data) == (subtype, 480, 240), (subtype, data, s.image_info(data))
+    for data in (b"", b"plain text", b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"%PDF-1.4", PNG[:18],
+                 PNG[:16] + b"\x00" * 8, b"\xff\xd8\xff\xda\x00\x02", b"\xff\xd8\xff", b"RIFF\x00\x00\x00\x00WAVEfmt "):
+        assert s.image_info(data) is None, data
+
+
+def picture(name: str, n: int, width: int) -> s.InlineImage:
+    return s.InlineImage(Path(name), PNG, f"image{n}@draft.invalid", "png", width)
+
+
+def test_image_marks_in_text():
+    small, big = picture("curva de frío.png", 1, 480), picture("b.png", 2, 4000)
+    one = '<img src="cid:image1@draft.invalid" alt="curva_de_frío" width="480">'
+    two = '<img src="cid:image2@draft.invalid" alt="b" width="600">'  # wider than the default: shown at 600
+    assert s.text_html("Uno:\n[image 1]\nDos <b>:\n[image 2]\nfin\n", [small, big]) == (
+        f"Uno:<br>{one}<br>Dos &lt;b&gt;:<br>{two}<br>fin")
+    assert s.text_html("[Image 2, 400px] y [imagen 1 , 50 px]", [small, big]) == (
+        two.replace("600", "400") + " y " + one.replace("480", "50"))
+    assert s.text_html("[image 1][image1]", [small]) == one + one  # the same picture twice
+    assert s.text_html("Hola", [small, big]) == f"Hola<br><br>{one}<br><br>{two}"  # no marks: below the text
+    assert s.text_html("", [small]) == one
+    assert s.text_html("[imagen tomada en Murcia] [image 1]", [small]) == f"[imagen tomada en Murcia] {one}"
+    assert 'width="50"' in s.text_html("", [picture("dot.png", 1, 1)])  # never too small to be noticed
+    assert s.text_html("[image 1] & co", []) == "[image 1] &amp; co"  # without images nothing is a mark
+    for text, error in (("[image 2]", "go from 1 to 1"), ("[image 0]", "go from 1 to 1"), ("[image]", "not understood"),
+                        ("[image 1, big]", "not understood"), ("[image 1, 20px]", "between 50 and 1200"),
+                        ("[image 1, 0px]", "between 50 and 1200"), ("[image 1, 5000px]", "between 50 and 1200")):
+        raises(lambda: s.text_html(text, [small]), error)
+    # A mark in the quoted original belongs to whoever wrote that email: it stays as text.
+    raw = s.build_reply_draft(["a@b.org"], [], "x", "m1@test", [], "Va: [image 1]", "h", "mira [image 1]", images=[small])
+    d = s.email.message_from_bytes(raw, policy=s.policy.default)
+    html = d.get_body(("html",)).get_content()
+    assert html.count("<img") == 1 and "mira [image 1]</pre>" in html and f"Va: {one}<br><br><div" in html, html
+
+
+def test_compose_and_reply_with_images():
+    outbox = TMP / "outbox"
+    outbox.mkdir(exist_ok=True)
+    report, chart, photo = outbox / "informe final.pdf", outbox / "curva 2026.png", outbox / "foto.jpg"
+    fake, outside = outbox / "clave.png", TMP / "outside.png"
+    report.write_bytes(b"%PDF-1.4")
+    for path, data in ((chart, PNG), (photo, PICTURES["jpeg"][0]), (fake, b"user=ana password=1234"), (outside, PNG)):
+        path.write_bytes(data)
+    launched: list[list[str]] = []
+    real = s.subprocess.Popen, s.thunderbird_exe
+    s.subprocess.Popen = lambda args, **kw: launched.append(args)
+    s.thunderbird_exe = lambda cfg: Path("thunderbird")
+    s.tempfile.tempdir = str(TMP)
+
+    def draft():
+        assert launched[-1][:2] == ["thunderbird", "-file"], launched[-1]
+        d = s.email.message_from_bytes(Path(launched[-1][2]).read_bytes(), policy=s.policy.default)
+        parts = [(p.get_content_type(), p.get("Content-ID"), p.get_filename(), p.get_payload(decode=True))
+                 for p in d.walk() if p.get_content_maintype() == "image"]
+        return d, d.get_body(("html",)).get_content(), parts
+
+    try:
+        write_config()
+        fresh_index()
+        raises(lambda: s.compose(to="a@b.org", images=[str(chart)]), "switched off")
+        write_config(dirs=f"['{outbox.as_posix()}']")
+        fresh_index()
+        out = s.compose(to="a@b.org", cc="c@d.es", bcc="e@f.org", subject="Año nuevo", body="Mira:\n[image 1]\nfin secreto",
+                        images=[str(chart)])
+        d, html, parts = draft()
+        assert d.get_content_type() == "multipart/related" and d["X-Unsent"] == "1" and d["From"] is None, dict(d)
+        assert (d["To"], d["Cc"], d["Bcc"], d["Subject"]) == ("a@b.org", "c@d.es", "e@f.org", "Año nuevo"), dict(d)
+        assert d["References"] is None and 'Mira:<br><img src="cid:image1@draft.invalid" alt="curva_2026" width="480"><br>fin' in html
+        assert parts == [("image/png", "<image1@draft.invalid>", "curva_2026.png", PNG)], parts
+        assert "with curva 2026.png inside the text" in out and "no automatic signature" in out and "attachment bar" in out, out
+        # The number of a mark is the place in the list, repeated files included; a repeated file travels once.
+        s.compose(to="a@b.org", body="[image 3] [image 2]", images=[str(chart), str(chart), str(photo)], attachments=[str(report)])
+        d, html, parts = draft()
+        assert d.get_content_type() == "multipart/mixed" and [a.get_filename() for a in d.iter_attachments()] == ["informe final.pdf"]
+        assert html.index("image2@") < html.index("image1@") and html.count("<img") == 3, html
+        assert [(p[0], p[2]) for p in parts] == [("image/png", "curva_2026.png"), ("image/jpeg", "foto.jpeg")], parts
+        # A reply keeps its thread, quote and recipients; without images compose() goes as before.
+        out = s.reply(id="INBOX#1", body="Va:\n[image 1]", images=[str(photo)])
+        d, html, parts = draft()
+        assert d["To"] == "ana@example.org" and d["In-Reply-To"] == "<m1@test>" and len(parts) == 1, dict(d)
+        assert html.index("<img") < html.index("moz-cite-prefix") < html.index("Hola Alex"), html
+        assert "foto.jpg inside the text" in out and "attached" not in out, out
+        out = s.compose(to="a@b.org", body="[image 1]")
+        assert launched[-1][1] == "-compose" and "body=%5Bimage%201%5D" in launched[-1][2], launched[-1]
+        assert "contains [image 1] but no images were passed" in out, out
+        for files in ([], [str(report)]):
+            assert "contains [image 1] but no images" in s.reply(id="INBOX#1", body="[image 1]", attachments=files)
+        assert "no images were passed" not in s.reply(id="INBOX#1", body="Visto.")
+        # Refusals come before any draft is written or window opened.
+        before = len(launched), len(list((TMP / s.DRAFT_FOLDER).glob("*.eml")))
+        for call in (s.compose, s.reply):
+            who = {"to": "a@b.org"} if call is s.compose else {"id": "INBOX#1"}
+            raises(lambda: call(**who, images=[str(fake)]), "not a PNG, JPEG, GIF or WebP")
+            raises(lambda: call(**who, images=[str(outside)]), "outside the folders")
+            raises(lambda: call(**who, body="[image 2]", images=[str(chart)]), "go from 1 to 1")
+        limit, s.MAX_IMAGE = s.MAX_IMAGE, 10
+        try:
+            raises(lambda: s.compose(to="a@b.org", images=[str(chart)]), "limit for a picture")
+        finally:
+            s.MAX_IMAGE = limit
+        assert (len(launched), len(list((TMP / s.DRAFT_FOLDER).glob("*.eml")))) == before
+    finally:
+        s.subprocess.Popen, s.thunderbird_exe = real
+        s.tempfile.tempdir = None
+        write_config()
+    log = (Path(os.environ["TB_DATA_DIR"]) / "audit.log").read_text(encoding="utf-8")
+    assert "curva 2026.png" in log and "fin secreto" not in log, "audit.log names the pictures, never the text"
 
 
 def test_save_attachment():
@@ -1006,6 +1140,9 @@ MUTATING = [
     test_reply_quote_as_thunderbird_writes_it,
     test_reply_and_forward_tools,
     test_reply_draft_file,
+    test_picture_headers,
+    test_image_marks_in_text,
+    test_compose_and_reply_with_images,
     test_save_attachment,
     test_any_path_and_secret_files,
     test_config_reload_without_restart,

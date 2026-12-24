@@ -46,6 +46,7 @@ whole_thread = true
 
 [compose]
 # Attachments for compose(), reply() and forward() are off until you allow them, in one of two ways.
+# The pictures compose() and reply() put inside the text follow the same settings.
 # Only from some folders, subfolders included. Keep the list short: whatever is in these folders
 # could end up attached to a message an email asked the assistant to write.
 # Use single quotes for Windows paths.

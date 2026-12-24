@@ -6,10 +6,10 @@ are copied into a local SQLite full-text index in the user's data folder (keep t
 cloud-synced locations). A configurable exclusion list keeps folders, senders, subjects, body
 patterns and whole conversations out of that index, so excluded mail never reaches the model. The
 only actions with an effect outside the server are compose(), reply() and forward(), which open a
-Thunderbird compose window that the user reviews and sends by hand (a reply with attachments is
-opened from a draft file written to the system's temporary folder; they attach local files only from
-folders the user listed in the configuration), and save_attachment(), which writes an attachment
-into the one folder the user set for it.
+Thunderbird compose window that the user reviews and sends by hand (a reply with attachments, or a
+message with pictures in its text, is opened from a draft file written to the system's temporary
+folder; they take local files only from where the configuration allows it), and save_attachment(),
+which writes an attachment into the one folder the user set for it.
 
 Configuration, from the environment (both optional):
   TB_CONFIG    path to config.toml (exclusion rules, profile, Thunderbird executable);
@@ -97,6 +97,8 @@ DEFAULT_REPLY_HEADER = "On {date} {time}, {sender} wrote:"  # line above the quo
 MAX_OUTPUT = 40_000              # characters returned to the model per call
 MAX_BODY_STORED = 200_000        # characters of body text kept per message (long HTML newsletters)
 MAX_ATTACHMENT = 50 * 1024**2    # attachments larger than this are not opened
+MAX_IMAGE = 10 * 1024**2         # pictures embedded in the text larger than this are refused
+BIG_MESSAGE = 20 * 1024**2       # drafts larger than this get a warning: many mail servers refuse them
 MAX_UNZIPPED = 200 * 1024**2     # DOCX and XLSX are zip files: one that inflates beyond this is refused
 MAX_PDF_PAGES = 2_000            # pages of text taken from one PDF
 MAX_HTML_PARSED = 1_000_000      # characters of HTML given to the parser; malformed markup can make it slow
@@ -1383,7 +1385,8 @@ def build_compose_spec(
 # HTML body and the attached files. It is the one route that takes text and attachments together;
 # until 0.6.0 such a reply used the native window and left the text on the clipboard, where it was
 # lost as soon as anything else was copied (2026-11-30). Like the mailto: route, it does not mark
-# the original as replied.
+# the original as replied; unlike it, it opens without the identity's automatic signature
+# (Thunderbird 162, 2026-12-24).
 #
 # The quote goes in html-body, as Thunderbird's Reply button writes it: a blockquote type="cite"
 # (the coloured bar), nested once more for each quote level the original already had. Through the
@@ -1521,6 +1524,125 @@ def quote_html(lines: list[tuple[int, str]]) -> str:
     return '<blockquote type="cite">' + "".join(out) + "</blockquote>"
 
 
+# Pictures inside the text of compose() and reply(). Only the draft file can carry them: Thunderbird
+# drops the pictures of a mailto: body, and a command line is too short for one (checked on
+# Thunderbird 162, 2026-12-24). The draft keeps each picture as an inline part next to the HTML that
+# shows it, and Thunderbird sends it embedded in the same way.
+#
+# An embedded picture does not appear in the window's attachment bar, so it must not become a quiet
+# way to send a file: the path goes through the same rules as an attachment, the file has to be a real
+# picture (judged by its first bytes, not its name), the server writes the <img> tag itself and never
+# narrower than IMAGE_MIN_WIDTH, and the tool's answer and audit.log name every embedded file.
+
+IMAGE_WIDTH = 600  # widest a picture is shown when its mark gives no width; the file is never resized
+IMAGE_MIN_WIDTH, IMAGE_MAX_WIDTH = 50, 1200
+_IMAGE_LIKE = re.compile(r"\[imagen?\s*(?:[\d,][^\]\n]*)?\]", re.I)  # anything that looks meant as a mark
+_IMAGE_MARK = re.compile(r"\[imagen?\s*(\d+)\s*(?:,\s*(\d+)\s*px\s*)?\]", re.I)
+
+
+@dataclass
+class InlineImage:
+    path: Path
+    data: bytes
+    cid: str      # Content-ID that ties the <img> tag to its part; Thunderbird writes its own when it sends
+    subtype: str  # png, jpeg, gif or webp
+    width: int    # of the picture itself, in pixels
+
+    @property
+    def name(self) -> str:
+        # Thunderbird turns spaces and symbols in these names into '+' and '%' codes.
+        return re.sub(r"[^\w.-]+", "_", self.path.stem).strip("_") or "image"
+
+
+def image_info(data: bytes) -> tuple[str, int, int] | None:
+    """(MIME subtype, width, height) read from the header of a PNG, JPEG, GIF or WebP file, or None."""
+    def number(start: int, size: int, order: str) -> int:
+        return int.from_bytes(data[start:start + size], order)
+
+    found = None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        found = "png", number(16, 4, "big"), number(20, 4, "big")
+    elif data[:6] in (b"GIF87a", b"GIF89a"):
+        found = "gif", number(6, 2, "little"), number(8, 2, "little")
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        if data[12:16] == b"VP8X":  # extended: 24-bit sizes minus one
+            found = "webp", number(24, 3, "little") + 1, number(27, 3, "little") + 1
+        elif data[12:16] == b"VP8L" and data[20:21] == b"\x2f":  # lossless: two 14-bit sizes minus one
+            bits = number(21, 4, "little")
+            found = "webp", (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+        elif data[12:16] == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":  # lossy: 14-bit sizes
+            found = "webp", number(26, 2, "little") & 0x3FFF, number(28, 2, "little") & 0x3FFF
+    elif data[:3] == b"\xff\xd8\xff":
+        pos = 2
+        while pos + 9 <= len(data) and data[pos] == 0xFF:  # one segment after another up to the frame header
+            marker = data[pos + 1]
+            if marker == 0xFF:  # padding
+                pos += 1
+            elif marker == 0x01 or 0xD0 <= marker <= 0xD8:  # markers without a segment
+                pos += 2
+            elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                found = "jpeg", number(pos + 7, 2, "big"), number(pos + 5, 2, "big")
+                break
+            elif marker in (0xD9, 0xDA):  # pixels or end of file before any frame header
+                break
+            else:
+                pos += 2 + number(pos + 2, 2, "big")
+    return found if found and found[1] and found[2] else None
+
+
+def load_images(idx: Index, paths: list[str] | None) -> list[InlineImage]:
+    """The pictures for [image 1], [image 2]... in that order. Refuses what may not be attached and
+    what is not a picture mail programs show."""
+    out: list[InlineImage] = []
+    known: dict[Path, InlineImage] = {}
+    for raw in paths or []:
+        # One path per call: the check drops repeated files, which would shift the numbers of the marks.
+        path = attachments_allowed(idx, [raw])[0]
+        if path not in known:
+            size = path.stat().st_size
+            if size > MAX_IMAGE:
+                raise ToolError(f"{raw} is {size / 1024**2:.0f} MB, above the {MAX_IMAGE // 1024**2} MB limit for a "
+                                "picture inside the text; make it smaller or attach it")
+            data = path.read_bytes()
+            info = image_info(data)
+            if info is None:
+                raise ToolError(f"{raw} is not a PNG, JPEG, GIF or WebP picture; convert it to one of them, or attach it")
+            known[path] = InlineImage(path, data, f"image{len(known) + 1}@draft.invalid", info[0], info[1])
+        out.append(known[path])
+    return out
+
+
+def text_html(text: str, images: list[InlineImage] | None = None) -> str:
+    """The text of a message as HTML, with each picture where its [image N] mark is and the pictures
+    without a mark below the text. Only the assistant's text comes here, never the quoted original,
+    so a mark written in someone else's email does nothing."""
+    html = html_escape(text.replace("\r\n", "\n").rstrip(), quote=False)
+    if images:
+        placed: set[int] = set()
+
+        def tag(n: int, width: int | None = None) -> str:
+            if not 1 <= n <= len(images):
+                raise ToolError(f"the text has the mark [image {n}], but the images passed go from 1 to {len(images)}")
+            if width is not None and not IMAGE_MIN_WIDTH <= width <= IMAGE_MAX_WIDTH:
+                raise ToolError(f"the width of [image {n}] must be between {IMAGE_MIN_WIDTH} and {IMAGE_MAX_WIDTH} px, got {width}")
+            placed.add(n)
+            img = images[n - 1]
+            shown = width or max(IMAGE_MIN_WIDTH, min(img.width, IMAGE_WIDTH))
+            return f'<img src="cid:{img.cid}" alt="{html_escape(img.name)}" width="{shown}">'
+
+        def mark(found: re.Match) -> str:
+            m = _IMAGE_MARK.fullmatch(found[0])
+            if m is None:
+                raise ToolError(f"mark not understood: {found[0]}; write [image 1], or [image 1, 400px] to set its width")
+            return tag(int(m[1]), int(m[2]) if m[2] else None)
+
+        html = _IMAGE_LIKE.sub(mark, html)
+        rest = [tag(n) for n in range(1, len(images) + 1) if n not in placed]
+        html = "\n\n".join(([html] if html else []) + rest)
+    # No raw line breaks: Thunderbird keeps them as extra blank lines next to the <br>.
+    return html.replace("\n", "<br>")
+
+
 _MSG_ID = re.compile(r"[!-;=?-~]+")  # printable, without spaces and angle brackets
 
 
@@ -1533,12 +1655,10 @@ def thread_headers(message_id: str, refs: list[str]) -> tuple[str, str] | None:
     return f"<{message_id}>", " ".join(f"<{r}>" for r in chain)
 
 
-def reply_top(text: str, header: str) -> str:
+def reply_top(text: str, header: str, images: list[InlineImage] | None = None) -> str:
     """The reply text and, below it, the header line of the quote, as HTML."""
-    text = text.replace("\r\n", "\n").rstrip()
-    # No raw line breaks outside the quote: Thunderbird keeps them as extra blank lines next to the <br>.
-    top = html_escape(text, quote=False).replace("\n", "<br>") + "<br><br>" if text else "<br>"
-    return top + f'<div class="moz-cite-prefix">{html_escape(header, quote=False)}<br></div>'
+    top = text_html(text, images)
+    return (top + "<br><br>" if top else "<br>") + f'<div class="moz-cite-prefix">{html_escape(header, quote=False)}<br></div>'
 
 
 def build_reply_mailto(
@@ -1578,35 +1698,43 @@ def reply_sender(prefs: dict[str, str], found: dict) -> str:
     return ""
 
 
-def build_reply_draft(
-    to: list[str], cc: list[str], subject: str, message_id: str, refs: list[str], text: str, header: str,
-    original: str, flowed: bool = False, delsp: bool = False, attachments: list[Path] | None = None,
-    sender: str = "",
+def build_draft(
+    to: list[str], cc: list[str], subject: str, html: str, attachments: list[Path] | None = None,
+    images: list[InlineImage] | None = None, bcc: list[str] | None = None, sender: str = "",
+    thread: tuple[str, str] | None = None,
 ) -> bytes:
-    """An unsent draft (.eml with X-Unsent: 1) of a reply: the recipients, the threading headers, the
-    text and the quoted original as HTML (as build_reply_mailto writes them, never shortened, since a
-    file has no length limit) and the attached files."""
+    """An unsent draft (.eml with X-Unsent: 1): recipients, threading headers, an HTML body, the
+    pictures that body shows and the attached files."""
     msg = EmailMessage(policy=policy.SMTP)
     msg["X-Unsent"] = "1"
-    if sender:
-        msg["From"] = sender
-    if to:
-        msg["To"] = ", ".join(to)
-    if cc:
-        msg["Cc"] = ", ".join(cc)
+    for name, value in (("From", sender), ("To", ", ".join(to)), ("Cc", ", ".join(cc)), ("Bcc", ", ".join(bcc or []))):
+        if value:
+            msg[name] = value
     msg["Subject"] = re.sub(r"[\r\n]+", " ", subject)
-    thread = thread_headers(message_id, refs)
     if thread:
         msg["In-Reply-To"], msg["References"] = thread
-    body = reply_top(text, header) + quote_html(quote_lines(original, flowed, delsp))
     msg.set_content(
         '<html><head><meta http-equiv="content-type" content="text/html; charset=UTF-8"></head><body>'
-        + body + "</body></html>\n", subtype="html", charset="utf-8",
+        + html + "</body></html>\n", subtype="html", charset="utf-8",
     )
+    for img in {i.cid: i for i in images or []}.values():  # a picture used twice travels once
+        msg.add_related(img.data, "image", img.subtype, cid=f"<{img.cid}>", filename=f"{img.name}.{img.subtype}",
+                        disposition="inline")
     for path in attachments or []:
         maintype, _, subtype = (mimetypes.guess_type(path.name)[0] or "application/octet-stream").partition("/")
         msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=path.name)
     return msg.as_bytes()
+
+
+def build_reply_draft(
+    to: list[str], cc: list[str], subject: str, message_id: str, refs: list[str], text: str, header: str,
+    original: str, flowed: bool = False, delsp: bool = False, attachments: list[Path] | None = None,
+    sender: str = "", images: list[InlineImage] | None = None,
+) -> bytes:
+    """The draft of a reply: the text and the quoted original as build_reply_mailto writes them, but
+    never shortened, since a file has no length limit."""
+    html = reply_top(text, header, images) + quote_html(quote_lines(original, flowed, delsp))
+    return build_draft(to, cc, subject, html, attachments, images, sender=sender, thread=thread_headers(message_id, refs))
 
 
 def draft_folder() -> Path:
@@ -1621,17 +1749,37 @@ def write_draft(data: bytes, now: float | None = None) -> Path:
     """Write a draft file for Thunderbird to open, after deleting the ones older than a day."""
     folder = draft_folder()
     now = time.time() if now is None else now
-    for old in folder.glob("reply-*.eml"):
+    for old in folder.glob("*.eml"):  # the folder holds nothing but these drafts
         try:
             if now - old.stat().st_mtime > DRAFT_MAX_AGE:
                 old.unlink()
         except OSError:
             pass  # already gone, or held open by another program
-    path = folder / f"reply-{datetime.fromtimestamp(now):%Y%m%d-%H%M%S}-{secrets.token_hex(4)}.eml"
+    path = folder / f"draft-{datetime.fromtimestamp(now):%Y%m%d-%H%M%S}-{secrets.token_hex(4)}.eml"
     with path.open("xb") as fh:
         fh.write(data)
     private_file(path)
     return path
+
+
+def draft_notes(data: bytes, images: list[InlineImage]) -> str:
+    """What the user has to know about a window opened from a draft file."""
+    notes = " Thunderbird adds no automatic signature to a window opened this way."
+    if images:
+        notes += " The pictures inside the text are not listed in the window's attachment bar."
+    if len(data) > BIG_MESSAGE:
+        notes += f" The message takes {len(data) / 1024**2:.0f} MB, more than many mail servers accept."
+    return notes
+
+
+def image_names(images: list[InlineImage]) -> str:
+    return ", ".join(dict.fromkeys(i.path.name for i in images))
+
+
+def unused_mark(text: str) -> str:
+    """Said when the text has a picture mark but no pictures came: forgotten, or passed as attachments."""
+    found = _IMAGE_MARK.search(text)
+    return f" The text contains {found[0]} but no images were passed, so it stays as written." if found else ""
 
 
 def exe_candidates(platform: str = sys.platform, env=os.environ, home: Path | None = None) -> list[Path]:
@@ -1742,7 +1890,9 @@ server = MCPServer(
         "Some mail is excluded on purpose by the user's privacy filter; do not try to reach it "
         "another way. Only mail Thunderbird has already downloaded is visible. compose() opens a "
         "pre-filled Thunderbird window for a new message; reply() and forward() open a reply or forward "
-        "window for a message id, with the text and any attachments already in it. None of them "
+        "window for a message id, with the text and any attachments already in it. compose() and "
+        "reply() also put pictures inside the text: pass their paths in images and write [image 1], "
+        "[image 2] where each one goes. None of them "
         "sends; say so to the user and remind them to review the "
         "window. Files are attached only where the user allowed it in config.toml, and key, password "
         "and hidden files never; when an attachment is refused, pass on to the user what the error "
@@ -2208,7 +2358,8 @@ def save_attachment(id: str, attachment: str = "1") -> str:
 @server.tool(annotations=COMPOSE)
 @tool_errors
 def compose(
-    to: str, subject: str = "", body: str = "", cc: str = "", bcc: str = "", attachments: list[str] | None = None
+    to: str, subject: str = "", body: str = "", cc: str = "", bcc: str = "", attachments: list[str] | None = None,
+    images: list[str] | None = None,
 ) -> str:
     """Open a pre-filled Thunderbird compose window. Nothing is sent: the user reviews and sends.
 
@@ -2217,7 +2368,11 @@ def compose(
     config.toml ([compose] attachment_dirs, or allow_any_path for any folder); hidden files, key and
     password files, the Thunderbird profile and folders in never_attach are always refused. Never
     copy or move a file to get around a refusal.
-    The whole message must fit in one command line (roughly 5,000-10,000 characters of text).
+    images: absolute paths of PNG, JPEG, GIF or WebP files to show inside the text, accepted under the
+    same rules as attachments. Write [image 1], [image 2]... in body, on a line of their own, where
+    each one goes; [image 1, 400px] sets the width it is shown at (50-1200, by default its own up to
+    600). A picture without a mark goes below the text.
+    Without images the whole message must fit in one command line (roughly 5,000-10,000 characters of text).
     This always starts a new conversation: to answer a message use reply(), to pass one on use forward().
     """
     idx = get_index()
@@ -2226,17 +2381,27 @@ def compose(
         raise ToolError("at least one recipient is needed in 'to'")
     cc_list, bcc_list = split_addresses(cc), split_addresses(bcc)
     files = attachments_allowed(idx, attachments)
+    pictures = load_images(idx, images)
     exe = thunderbird_exe(idx.cfg)
-    spec = build_compose_spec(recipients, cc_list, bcc_list, subject, body, files)
-    _open_compose_window(exe, spec)
+    notes = "" if pictures else unused_mark(body)
+    if pictures:
+        data = build_draft(recipients, cc_list, subject, text_html(body, pictures) + "<br>", files, pictures, bcc=bcc_list)
+        _open_draft(exe, write_draft(data))
+        notes = draft_notes(data, pictures)
+    else:
+        spec = build_compose_spec(recipients, cc_list, bcc_list, subject, body, files)
+        _open_compose_window(exe, spec)
     audit("compose", json.dumps({"to": recipients, "cc": cc_list, "bcc": bcc_list, "subject": subject,
-                                 "attachments": [str(p) for p in files]}, ensure_ascii=False), "window opened")
+                                 "attachments": [str(p) for p in files], "images": [str(i.path) for i in pictures]},
+                                ensure_ascii=False), "window opened")
     return (
         f"Opened a Thunderbird compose window to {', '.join(recipients)}"
         + (f" (cc {', '.join(cc_list)})" if cc_list else "")
         + f", subject {subject!r}"
         + (f", attaching {', '.join(p.name for p in files)}" if files else "")
-        + ". Nothing has been sent: the user reviews the text"
+        + (f", with {image_names(pictures)} inside the text" if pictures else "")
+        + "." + notes
+        + " Nothing has been sent: the user reviews the text"
         + (" and the attachments" if files else "")
         + " and presses Send."
     )
@@ -2288,7 +2453,10 @@ def original_message_uri(idx: Index, row: sqlite3.Row) -> str:
 
 @server.tool(annotations=COMPOSE)
 @tool_errors
-def reply(id: str, body: str = "", reply_all: bool = True, attachments: list[str] | None = None) -> str:
+def reply(
+    id: str, body: str = "", reply_all: bool = True, attachments: list[str] | None = None,
+    images: list[str] | None = None,
+) -> str:
     """Open a Thunderbird reply window for a message (id from search), in the same conversation,
     with the original quoted below. Nothing is sent: the user reviews and sends.
 
@@ -2296,26 +2464,30 @@ def reply(id: str, body: str = "", reply_all: bool = True, attachments: list[str
     reply_all: true (default) answers the sender (or the Reply-To address) and everyone in To and
       Cc except the user's own addresses; false answers the sender only.
     attachments: absolute paths, accepted under the same rules as in compose(); never copy or move
-      a file to get around a refusal. With attachments the window opens from a draft file the server
-      writes to the system's temporary folder (deleted after a day); text, quote and recipients are
-      the same.
+      a file to get around a refusal.
+    images: absolute paths of PNG, JPEG, GIF or WebP files to show inside the reply text, placed with
+      [image 1], [image 2]... marks in body as in compose().
+    With attachments or images the window opens from a draft file the server writes to the system's
+    temporary folder (deleted after a day); text, quote and recipients are the same.
     """
     idx = get_index()
     idx.refresh()
     with idx.lock:
         row = idx.resolve(id)  # refuses messages the privacy filter excludes
     files = attachments_allowed(idx, attachments)  # a refusal must come before anything is written or opened
+    pictures = load_images(idx, images)
     exe = thunderbird_exe(idx.cfg)
     msg, found = stored_message(idx, row, id)
     prefs = read_mail_prefs(idx.profile)
     to, cc = reply_recipients(found, decode_hdr(msg.get("Reply-To")), own_addresses(prefs), reply_all)
     subject = found["subject"] if _REPLY_PREFIX.match(found["subject"] or "") else f"Re: {found['subject']}"
     header = reply_header(idx.cfg["reply_header"], found["date"], found["sender"])
-    if files:
-        draft = write_draft(build_reply_draft(to, cc, subject, found["message_id"], found["refs"], body, header,
-                                              found["body"], *plain_flowed(msg), attachments=files,
-                                              sender=reply_sender(prefs, found)))
-        _open_draft(exe, draft)
+    notes = "" if pictures else unused_mark(body)
+    if files or pictures:
+        data = build_reply_draft(to, cc, subject, found["message_id"], found["refs"], body, header, found["body"],
+                                 *plain_flowed(msg), attachments=files, sender=reply_sender(prefs, found), images=pictures)
+        _open_draft(exe, write_draft(data))
+        notes += draft_notes(data, pictures)
         route = "draft"
     else:
         url = build_reply_mailto(to, cc, subject, found["message_id"], found["refs"], body, header, found["body"],
@@ -2323,16 +2495,18 @@ def reply(id: str, body: str = "", reply_all: bool = True, attachments: list[str
         _open_compose_window(exe, url)
         route = "mailto"
     audit("reply", json.dumps({"id": id, "reply_all": reply_all, "to": to, "cc": cc, "route": route,
-                               "attachments": [str(p) for p in files]}, ensure_ascii=False), "window opened")
+                               "attachments": [str(p) for p in files], "images": [str(i.path) for i in pictures]},
+                              ensure_ascii=False), "window opened")
     linked = thread_headers(found["message_id"], found["refs"]) is not None
     return (
         f"Opened a Thunderbird reply window for {id} with the text already in it"
         + (f" and {', '.join(p.name for p in files)} attached" if files else "")
+        + (f", with {image_names(pictures)} inside the text" if pictures else "")
         + ", in the same conversation"
         + (f", to {', '.join(to)}" if to else " (no recipient: the original was the user's own message to themselves)")
         + (f", cc {', '.join(cc)}" if cc else "")
         + ("" if linked else "; the original has no usable Message-ID, so the reply cannot be linked to it")
-        + ". Thunderbird will not mark the original as replied. Nothing has been sent: the user reviews"
+        + ". Thunderbird will not mark the original as replied." + notes + " Nothing has been sent: the user reviews"
         " the window and presses Send."
     )
 
