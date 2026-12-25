@@ -2,6 +2,18 @@
 
 All notable changes to this project are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 0.9.0 (2026-12-25)
+
+Includes a security fix. Upgrade recommended if you use sender rules. The index is rebuilt once on the first call.
+
+- Privacy filter: a sender rule could miss a message when the sender's display name had brackets, an `@`, a parenthesis or a quote outside quotation marks, for example `Atención [Madrid] <info@bank.example>`. Names with accents travel encoded, and decoding them always leaves them that way. Python's parser gives up on such a header, so no address was compared with the rules. Up to 0.8.0 those messages were indexed and could be read. The rules now check every address the header can be read as, before and after decoding, including one written in the display name. The same change gives `reply` the right recipient for those messages.
+- New `view_image` tool: shows the assistant a picture received by mail (PNG, JPEG, GIF or WebP, up to 7 MB and 8,000 pixels a side). `get_message` now says how many small pictures the text has, and `view_image` takes them as `p1`, `p2`...
+- New `find_contact` tool: the addresses of a person from the headers of the indexed mail, those the user has written to first. Addresses covered by a sender rule are left out.
+- New `pending_replies` tool: conversations whose last message waits for the user's answer, and those the user wrote and nobody answered. Newsletters, lists and automatic mail are left out.
+- New `open_message` tool: shows a message in Thunderbird, which may mark it as read. Until now no tool could change that.
+- Body rules also look at the file names of the small pictures inside the text.
+- Add `mcp__thunderbird__open_message` to your client's "ask" rules, and the other three next to the reading tools if you let those run freely.
+
 ## 0.8.0 (2026-12-25)
 
 - Pictures inside the text: `compose` and `reply` take a new `images` list of file paths, and the marks `[image 1]`, `[image 2]`... in the text say where each one goes. `[image 1, 400px]` sets the width it is shown at; without it, a picture is shown at its own width up to 600 pixels. A picture without a mark goes below the text, above the quote in a reply. PNG, JPEG, GIF and WebP are accepted, up to 10 MB each.

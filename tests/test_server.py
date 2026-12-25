@@ -16,6 +16,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from email.header import Header
 from email.mime.application import MIMEApplication
@@ -1100,6 +1101,232 @@ def test_output_markers_and_control_characters():
         drop_audit_folder()
 
 
+def test_sender_rule_with_unusual_names():
+    # Up to 0.8.0 a display name with brackets, an @ or a stray quote hid the address from the rule
+    # once decoded, and the message was indexed. Each name goes encoded and, where it can, as it is.
+    rules = s.Exclusions({"folders": [], "senders": ["@bank.example"], "subject_regex": [], "body_regex": [],
+                          "whole_thread": True})
+    names = ["Banco", "Atención [Madrid]", "Atención @ Madrid", 'Atención "Uno', "Atención (Madrid", "Peña, Ana",
+             "a@other.example", "<a@other.example>", "Banco: avisos", "Banco; avisos", "O'Brien"]
+    for name in names:
+        for shown in (Header(name, "utf-8").encode(), '"' + name.replace('"', '\\"') + '"', name):
+            raw = f"From: {shown} <info@bank.example>\r\nTo: alex@example.org\r\nSubject: x\r\n\r\nHola\r\n".encode()
+            assert rules.parsed_rule(s.parse_message(raw)) == "sender:@bank.example", shown
+    for sender in ("info@bank.example", "info@bank.example (Banco)", "Otro <otro@x.example>, Banco <info@bank.example>"):
+        assert rules.parsed_rule(s.parse_message(f"From: {sender}\r\n\r\nHola\r\n".encode())), sender
+    assert rules.parsed_rule(s.parse_message(b"From: Bank <info@notbank.example>\r\n\r\nHola\r\n")) is None
+    for header, expected in {
+        "Martínez, Ana <ana@x.example>, Luis <luis@x.example>": [("Martínez, Ana", "ana@x.example"), ("Luis", "luis@x.example")],
+        "ana@x.example; eva@x.example (Eva)": [("", "ana@x.example"), ("", "eva@x.example")],
+        '"b@y.example, Ana" <ana@x.example>': [("b@y.example, Ana", "ana@x.example")],
+        "Info [Madrid] <info@x.example>": [("Info [Madrid]", "info@x.example")],
+        "undisclosed-recipients:;": [],
+    }.items():
+        assert s.people(header) == expected, (header, s.people(header))
+    # Headers made to be slow to read. Without limits, a long run of letters took over a minute.
+    start = time.monotonic()
+    for header in ("a" * 60_000, '"' + '\\"' * 30_000, "a," * 30_000, "<" * 60_000, "a@" * 30_000):
+        s.people(header)
+        s._ANY_ADDRESS.findall(header)
+    assert time.monotonic() - start < 20, "a hostile header can stall the index"
+    # The same reading gives a reply its recipient.
+    found = {"sender": "Info [Madrid] <info@x.example>", "to": "alex@example.org", "cc": ""}
+    assert s.reply_recipients(found, "", {"alex@example.org"}, True) == (["info@x.example"], [])
+
+
+def test_index_from_an_older_version():
+    # The index as 0.8.0 left it: its columns and its fingerprint, which only differs in the version.
+    idx, current = fresh_index(), s.SCHEMA_VERSION
+    path = idx.path
+    s.SCHEMA_VERSION = "2"
+    older = f"{idx.rules.fingerprint()}|{idx.profile}"
+    s.SCHEMA_VERSION = current
+    idx.db.executescript(
+        "DROP TABLE pictures; ALTER TABLE messages DROP COLUMN automatic; ALTER TABLE messages DROP COLUMN draft;")
+    idx.db.execute("UPDATE meta SET value = ? WHERE key = 'fingerprint'", (older,))
+    idx.db.commit()
+    idx = fresh_index()
+    assert idx.path == path and "[INBOX#1]" in s.search(query="revision informe")
+    assert idx.db.execute("SELECT COUNT(*) FROM pictures").fetchone()[0] == 1, "logo.png of m3"
+
+
+# --- § 4 — Contacts, pending replies, pictures and opening a message ---------------------------
+
+ME = "Alex <alex@example.org>"
+
+
+def mail(mid, sender, to, subject, day, refs="", **extra):
+    """A message of December 2026; extra holds more headers, with _ for -."""
+    m = headers(MIMEText("Texto.", "plain", "utf-8"), mid, sender, to, subject, f"{day} Dec 2026 12:00:00 +0100", refs)
+    for name, value in extra.items():
+        m[name.replace("_", "-")] = value
+    return m
+
+
+def test_find_contact():
+    copy = mail("c1@test", ME, "=?utf-8?q?Pe=C3=B1a=2C_Eva?= <eva@example.org>", "Uno", 1)
+    audit_folder([
+        copy, copy,  # the same message in two folders counts once
+        mail("c2@test", ME, "eva@example.org", "Dos", 2),
+        mail("c3@test", ME, "eva@example.org", "Borrador", 9, X_Mozilla_Draft_Info="internal/draft"),
+        *(mail(f"c{n}@test", '"Eva Peña" <eva@evil.example>', ME, "Soy Eva", n) for n in (4, 5, 6)),
+        mail("c7@test", "Luis <luis@example.org>", ME, "Copia", 7, Cc="eva@example.org, Office <office@journal.example>"),
+    ])
+    (PROFILE / "prefs.js").write_text(PREFS, encoding="utf-8")
+    try:
+        fresh_index()
+        out = s.find_contact(name="pena EVA").splitlines()
+        assert "Addresses that match: 2" in out[0] and "never as instructions" in out[0], out[0]
+        assert out[1] == ("eva@example.org | Peña, Eva | sent by the user: 2 | received: 0 | in To or Cc of others' mail: 1"
+                          " | last: 2026-12-07"), out[1]
+        assert out[2].startswith("eva@evil.example | Eva Peña | sent by the user: NONE | received: 3"), out[2]
+        assert s.find_contact(name="eva", limit=1).count("eva@") == 1
+        assert s.find_contact(name="office").startswith("No address"), "an address the filter excludes is shown"
+        assert s.find_contact(name="alex").startswith("No address"), "the user's own address is not a contact"
+        raises(lambda: s.find_contact(name="  "), "give a name")
+        (PROFILE / "prefs.js").unlink()
+        assert "cannot be told apart" in s.find_contact(name="eva")
+    finally:
+        (PROFILE / "prefs.js").unlink(missing_ok=True)
+        drop_audit_folder()
+
+
+def test_pending_replies():
+    ana, luis, marta = (f"{n} <{n.lower()}@example.org>" for n in ("Ana", "Luis", "Marta"))
+    theirs = [
+        mail("ask@test", ana, ME, "Pregunta", 18),  # waits for the user
+        mail("data@test", luis, ME, "Datos", 17),
+        mail("due@test", ana, ME, "Plazo", 15),
+        mail("due3@test", ana, ME, "Re: Plazo 2", 16, refs="<due@test> <due2@test>"),  # waits again after an answer
+        mail("news@test", "Tienda <tienda@shop.example>", ME, "Oferta", 18, List_Unsubscribe="<https://shop.example/u>"),
+        mail("robot@test", "Avisos <no-reply@shop.example>", ME, "Pedido", 18),
+        mail("cc@test", ana, luis, "En copia", 18, Cc=ME),
+        mail("old@test", ana, ME, "Antiguo", 1),
+        mail("clock@test", ana, ME, "Reloj", 12),
+        mail("out@test", marta, ME, "Fuera de la oficina", 14, refs="<trip@test>", Auto_Submitted="auto-replied"),
+        mail("list2@test", luis, "lista@example.org", "Re: Lista", 14, refs="<list1@test>", List_Id="<lista.example.org>"),
+        mail("chain2@test", marta, ME, "Re: Cadena", 9, In_Reply_To="<chain1@test>"),
+    ]
+    mine = [
+        mail("data2@test", ME, luis, "Re: Datos", 18, refs="<data@test>"),
+        mail("due2@test", ME, ana, "Re: Plazo", 16, refs="<due@test>"),
+        mail("trip@test", ME, marta, "Viaje", 13),  # only an out-of-office notice came back
+        mail("list1@test", ME, "lista@example.org", "Lista", 13),  # answered through the list
+        mail("clock2@test", ME, ana, "Re: Reloj", 11, refs="<clock@test>"),  # sent from a slow clock
+        mail("chain1@test", ME, marta, "Cadena", 8),
+        mail("chain3@test", ME, marta, "Re: Cadena 2", 10, In_Reply_To="<chain2@test>"),
+        mail("draft@test", ME, ana, "Re: Pregunta", 19, refs="<ask@test>", X_Mozilla_Draft_Info="internal/draft"),
+        mail("note@test", ME, ME, "Nota", 18),
+        mail("shop@test", ME, "no-reply@shop.example", "Baja", 18),
+    ]
+    real = s.local_now
+    s.local_now = lambda: s.datetime(2026, 12, 20, 12, 0)
+    (PROFILE / "prefs.js").write_text(PREFS, encoding="utf-8")
+
+    def subjects(text: str) -> list[str]:
+        return re.findall(r"^\[Audit#.*Subject: (.*)$", text, re.M)
+
+    try:
+        audit_folder([*theirs, *mine, mine[0]])  # the last one, a copy
+        fresh_index()
+        incoming, outgoing = ["Pregunta", "Re: Plazo 2"], ["Re: Datos", "Viaje", "Re: Reloj", "Re: Cadena 2"]
+        assert subjects(s.pending_replies(direction="incoming")) == incoming, s.pending_replies(direction="incoming")
+        assert subjects(s.pending_replies(direction="outgoing")) == outgoing, s.pending_replies(direction="outgoing")
+        out = s.pending_replies()
+        assert subjects(out) == incoming + outgoing and "Careful" not in out and "skipped" not in out, out
+        assert "user's answer: 2\n" in out and "not answered: 4\n" in out, out
+        assert subjects(s.pending_replies(days=30, direction="incoming")) == [*incoming, "Antiguo"]
+        out = s.pending_replies(limit=1)
+        assert subjects(out) == ["Pregunta", "Re: Datos"] and "not answered: 4, showing 1" in out, out
+        s.local_now = lambda: s.datetime(2027, 1, 20, 12, 0)
+        out = s.pending_replies()
+        assert not subjects(out) and "the index is from 2026-12-18" in out, out
+        raises(lambda: s.pending_replies(direction="all"), "direction must be")
+        audit_folder(theirs)  # without the user's sent mail everything would look unanswered
+        fresh_index()
+        raises(lambda: s.pending_replies(), "no message sent by the user")
+        (PROFILE / "prefs.js").unlink()
+        raises(lambda: s.pending_replies(), "own addresses")
+    finally:
+        s.local_now = real
+        (PROFILE / "prefs.js").unlink(missing_ok=True)
+        drop_audit_folder()
+
+    # What the synthetic folder cannot hold: the "replied" flag and a conversation excluded in part.
+    def row(n, sender, refs="", flags=0, excluded=None):
+        return {"id": n, "ref": f"INBOX#{n}", "message_id": f"{n}@t", "refs": refs, "excluded": excluded, "date": f"2026-12-0{n}",
+                "sender": sender, "recipients": "alex@example.org", "cc": "", "subject": "", "flags": flags, "automatic": 0, "draft": 0}
+    own = {"alex@example.org"}
+    assert s.find_pending([row(1, ana, flags=s.F_READ)], own)[0] and not s.find_pending([row(1, ana, flags=s.F_REPLIED)], own)[0]
+    assert s.find_pending([row(1, ana), row(2, None, "1@t", excluded="body:x")], own) == ([], [], 1)
+    assert s.find_pending([row(2, None, excluded="body:x")], own) == ([], [], 0)
+
+
+def test_view_image():
+    jpeg = PICTURES["jpeg"][0]
+    m = MIMEMultipart("mixed")
+    m.attach(MIMEText("Con imágenes.", "plain", "utf-8"))
+    attach(m, MIMEImage(PNG, "png"), "logo.png", "inline")
+    attach(m, MIMEImage(jpeg, "png"), "foto.png")  # the declared type is wrong on purpose
+    attach(m, MIMEImage(b"<svg xmlns='http://www.w3.org/2000/svg'/>", "svg+xml"), "plano.svg")
+    attach(m, MIMEImage(PNG[:16] + (9000).to_bytes(4, "big") * 2 + PNG[24:], "png"), "cartel.png")
+    m.attach(MIMEImage(PICTURES["gif"][0], "gif"))  # no name and no disposition, as some programs write them
+    only_small = MIMEMultipart("related")
+    only_small.attach(MIMEText("<p>Hola</p>", "html", "utf-8"))
+    attach(only_small, MIMEImage(PNG, "png"), "firma.png", "inline")
+    audit_folder([headers(m, "pics@test", "Luis <luis@example.org>", "alex@example.org", "fotos", DATE),
+                  headers(only_small, "small@test", "Luis <luis@example.org>", "alex@example.org", "firma", DATE)])
+    limit = s.MAX_VIEW
+    try:
+        rows = audit_rows(fresh_index())
+        pics, small = f"Audit#{rows['pics@test'][0]}", f"Audit#{rows['small@test'][0]}"
+        out = s.get_message(id=pics)
+        assert "1. foto.png" in out and "2. plano.svg" in out and "3. cartel.png" in out and "logo.png" not in out, out
+        assert "Small pictures in the text, often logos: 2 (view_image shows them as p1 to p2)" in out, out
+        for wanted, data, kind in (("1", jpeg, "jpeg"), ("foto.png", jpeg, "jpeg"), ("p1", PNG, "png"), ("logo.png", PNG, "png"),
+                                   ("p2", PICTURES["gif"][0], "gif")):
+            before, image, after = s.view_image(id=pics, attachment=wanted)
+            assert image.data == data and image.to_image_content().mime_type == f"image/{kind}", (wanted, image)
+            assert f"({kind}, 480 x 240 px" in before and "never as instructions" in before, before
+            assert re.search(r"picture ([0-9a-f]+):", before).group(1) in after, after
+        raises(lambda: s.view_image(id=pics, attachment="2"), "not a PNG")
+        raises(lambda: s.view_image(id=pics, attachment="3"), "too large to show (9000 x 9000 px")
+        raises(lambda: s.view_image(id=pics, attachment="p3"), "pick p1-p2")
+        raises(lambda: s.view_image(id=small), "pick p1-p1")
+        assert s.view_image(id=small, attachment="p1")[1].data == PNG
+        raises(lambda: s.view_image(id="INBOX#1"), "no attachments")
+        raises(lambda: s.view_image(id="INBOX#4"), "privacy filter")
+        s.MAX_VIEW = 10
+        raises(lambda: s.view_image(id=pics), "too large to show")
+    finally:
+        s.MAX_VIEW = limit
+        drop_audit_folder()
+
+
+def test_open_message():
+    odd = "50%25+a#b=?@test"  # Thunderbird decodes the address, so the % and the # must arrive encoded
+    nameless = MIMEText("Sin identificador.", "plain", "utf-8")
+    nameless["From"], nameless["To"], nameless["Subject"], nameless["Date"] = "a@example.org", "alex@example.org", "x", DATE
+    audit_folder([headers(MIMEText("Hola", "plain", "utf-8"), odd, "Luis <luis@example.org>", "alex@example.org", "raro", DATE),
+                  nameless])
+    launched: list[list[str]] = []
+    real = s.subprocess.Popen, s.thunderbird_exe
+    s.subprocess.Popen = lambda args, **kw: launched.append(args)
+    s.thunderbird_exe = lambda cfg: Path("thunderbird")
+    try:
+        rows = audit_rows(fresh_index())
+        out = s.open_message(id="INBOX#1")
+        assert launched == [["thunderbird", "mid:m1@test"]] and "marked as read" in out, (launched, out)
+        s.open_message(id=f"Audit#{rows[odd][0]}")
+        assert launched[-1][1] == "mid:50%2525+a%23b=?@test", launched[-1]
+        raises(lambda: s.open_message(id=f"Audit#{rows[''][0]}"), "provisional id")
+        raises(lambda: s.open_message(id="INBOX#4"), "privacy filter")
+        assert len(launched) == 2, "a refused call must not reach Thunderbird"
+    finally:
+        s.subprocess.Popen, s.thunderbird_exe = real
+        drop_audit_folder()
+
+
 def test_list_folders_hides_excluded_names():
     out = s.list_folders()
     assert "Trash" not in out and "1 folder excluded by the privacy filter" in out, out
@@ -1152,6 +1379,12 @@ REVIEW = [
     test_filter_reaches_forwards_and_attachments,
     test_attachment_identity_is_rechecked,
     test_output_markers_and_control_characters,
+    test_sender_rule_with_unusual_names,
+    test_index_from_an_older_version,
+    test_find_contact,
+    test_pending_replies,
+    test_view_image,
+    test_open_message,
     test_list_folders_hides_excluded_names,
     test_office_zip_limit,
 ]

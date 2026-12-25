@@ -16,13 +16,17 @@ It was written for Claude Code and should work with any MCP client that can star
 | `search` | Full-text search: words, `"exact phrases"`, `OR`, `NOT` and `prefix*`. Accents are ignored. Filters for folder, sender, recipient, dates, attachments, unread and starred | reads |
 | `get_message` | Headers, flags, tags, attachment list and body text of one message | reads |
 | `get_thread` | Every readable message of a conversation, oldest first | reads |
+| `find_contact` | Email addresses of a person, from the headers of your mail, with how many messages you sent to each one and received from it (see [Contacts and pending replies](#contacts-and-pending-replies)) | reads |
+| `pending_replies` | Conversations of the last days whose last message waits for your answer, or that you wrote and nobody answered | reads |
 | `read_attachment` | Text of a PDF, DOCX, XLSX or plain-text attachment | reads |
+| `view_image` | Shows the assistant a picture you received, attached or inside the text: PNG, JPEG, GIF or WebP (see [Received pictures](#received-pictures)) | reads |
 | `save_attachment` | Saves an attachment as a file in the folder you set (see [Saving attachments](#saving-attachments)) | writes a file |
 | `compose` | Opens a pre-filled Thunderbird compose window for a new message, with attachments from folders you allow and pictures inside the text (see [Pictures inside the text](#pictures-inside-the-text)). Nothing is sent: you review it and press Send | opens a window (with pictures, from a draft file in the temporary folder) |
 | `reply` | Opens a reply to a message with the assistant's text already in it: same conversation, original quoted, everyone in copy by default, with attachments and pictures inside the text (see [Replies and forwards](#replies-and-forwards)) | opens a window (with attachments or pictures, from a draft file in the temporary folder) |
 | `forward` | Opens Thunderbird's forward window with the original attached as an `.eml` file, its attachments inside, plus your text and any files from allowed folders | opens a window |
+| `open_message` | Shows a message in Thunderbird, in a tab of its main window, for you to read it there | opens a tab; Thunderbird may mark the message as read |
 
-There is no tool to send, delete, move, flag or mark mail as read, so a malicious email cannot talk the assistant into doing any of that.
+There is no tool to send, delete, move or flag mail, so a malicious email cannot talk the assistant into doing any of that. The only trace these tools can leave in your mailbox is that a message shown with `open_message` may end up marked as read, like any message Thunderbird shows.
 
 ## Why another Thunderbird MCP server
 
@@ -47,12 +51,12 @@ The price of that design: only mail with an offline copy on this computer is vis
 1. Install the command, pinned to a release:
 
    ```
-   uv tool install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0
+   uv tool install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.9.0
    ```
 
-   With pipx: `pipx install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0`
+   With pipx: `pipx install git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.9.0`
 
-   Keep the `@v0.8.0`. Without it you install whatever the main branch holds that day, and an update reaches you only when you choose to install it. The [releases page](https://github.com/DanielGP121/thunderbird-local-mcp/releases) lists the versions.
+   Keep the `@v0.9.0`. Without it you install whatever the main branch holds that day, and an update reaches you only when you choose to install it. The [releases page](https://github.com/DanielGP121/thunderbird-local-mcp/releases) lists the versions.
 
 2. Create the configuration file. The command prints where it put it:
 
@@ -95,7 +99,7 @@ The price of that design: only mail with an offline copy on this computer is vis
      "mcpServers": {
        "thunderbird": {
          "command": "uvx",
-         "args": ["--from", "git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.8.0", "thunderbird-local-mcp"]
+         "args": ["--from", "git+https://github.com/DanielGP121/thunderbird-local-mcp@v0.9.0", "thunderbird-local-mcp"]
        }
      }
    }
@@ -110,7 +114,7 @@ Then ask things like "what arrived from the university this week?", "summarise t
 | Setting | Meaning | When empty |
 | --- | --- | --- |
 | `profile` | Thunderbird profile folder | The profile named in Thunderbird's `profiles.ini` |
-| `thunderbird_exe` | Thunderbird executable, used only by `compose` | Looked up on `PATH` and in the standard install folders |
+| `thunderbird_exe` | Thunderbird executable, used to open windows and messages | Looked up on `PATH` and in the standard install folders |
 | `[exclude]` | The privacy filter | Ships excluding the Trash, Spam and Junk folders |
 | `[compose] attachment_dirs` | Folders `compose`, `reply` and `forward` may attach files from, and `compose` and `reply` may take pictures from (see [Attachments](#attachments)) | Attachments are refused, unless `allow_any_path` is on |
 | `[compose] allow_any_path` | `true` lets them attach files from any folder, minus what is always refused | `false` |
@@ -144,7 +148,8 @@ How it behaves:
 
 - The filter runs before indexing. An excluded message keeps only what is needed to recognise it again (folder, position and message ids). Its sender, subject, text and attachments are never stored.
 - A message that carries an excluded one inside it (a colleague forwarding it as an attachment) is excluded as a whole.
-- `get_message`, `get_thread` and `read_attachment` refuse an excluded message even when asked for it by id. `read_attachment` reads the message again from the mailbox, checks it is the one that was indexed and runs the filter on it once more before extracting anything. If the text it extracts matches a body rule, it is not shown.
+- Every tool that takes the id of a message refuses an excluded one. `read_attachment` and `view_image` read the message again from the mailbox, checks it is the one that was indexed and runs the filter on it once more before extracting anything. If the text it extracts matches a body rule, it is not shown.
+- `find_contact` leaves out the addresses your sender rules cover, which can also appear as recipients of other people's messages, and `pending_replies` skips a conversation when one of its messages is excluded.
 - `list_folders` tells the assistant how many folders are excluded, never their names: a folder name can say what it holds.
 - Changing any rule rebuilds the whole index on the next call, because the text of what used to be excluded was never kept.
 - `thunderbird-local-mcp --report` shows how many messages each rule removes, per folder and per rule, without printing any mail text. Use it while you tune the rules.
@@ -152,6 +157,23 @@ How it behaves:
 Three practical notes. Write regular expressions between single quotes: inside double quotes TOML turns `\b` into a backspace character and the rule stops matching without any warning. Do not rely on subject rules alone for mail that must stay out: confidential messages often arrive under unrelated subjects, which is what body rules and `whole_thread` are for. And sender rules look at the `From` address of the message and of anything forwarded as an attachment, not at text pasted into a reply: a forward written inline ("---------- Forwarded message ----------") is caught only by subject and body rules.
 
 Folder names differ between providers and languages ("Deleted Items", "Papelera", "[Gmail]/Trash"). The report lists the names your accounts use.
+
+## Contacts and pending replies
+
+`find_contact` answers "what is Marta's address?" from the `From`, `To` and `Cc` headers of the indexed mail. It does not open Thunderbird's address book. Every word of the name must appear in the person's name or address, and accents are ignored. The addresses you have written to come first, because anybody can send you mail under any name: an address you have never written to is marked `sent by the user: NONE`, and the assistant is told to ask you before using it. A message that forges your own address as its sender can still make an address look written to, so check the recipient before pressing Send.
+
+`pending_replies` looks at the last message of each conversation of the last 14 days (or as many as you ask for, up to 365) and gives two lists:
+
+- **Waiting for your answer**: the last message is from somebody else, has one of your addresses in `To`, and Thunderbird does not have it marked as replied.
+- **Sent by you, not answered**: the last message is yours and was sent to somebody else.
+
+Newsletters, mailing lists, notifications and automatic replies are recognised by their headers (`List-Id`, `List-Unsubscribe`, `Auto-Submitted`, `Precedence`) or by addresses such as `no-reply@`, and do not count as mail to answer. An out-of-office notice does not count as an answer to you either; a message that arrives through a mailing list does. The tool cannot tell whether a message needs an answer: a "thank you" is listed like a question. A message that forges your address as its sender counts as yours here too. It needs your sent mail in the index, and says so when there is none.
+
+## Received pictures
+
+`view_image` takes the id of a message and one of its pictures: the number or file name in the attachment list, or `p1`, `p2`... for the small pictures inside the text (under 50 kB, mostly signature logos, or without a file name), which `get_message` only counts. The picture goes to the assistant as it came, up to 7 MB and 8,000 pixels a side; your client may set a lower limit. The format is judged by the first bytes of the file. SVG, TIFF, HEIC and other formats are refused.
+
+The privacy filter checks the message and the file names, but it cannot read the words inside a picture.
 
 ## Attachments
 
@@ -240,9 +262,11 @@ The assistant gets back the path and nothing of the content. Treat the file like
 | --- | --- |
 | The assistant reads mail it should not | The filter runs before the index, and excluded mail is not stored. It also looks inside forwarded messages and at attachment names, and checks attachment text when it is read |
 | The assistant goes around the filter by reading the profile or the index as plain files | Not something this server can prevent: deny your client's file tools access to both folders (example below) |
-| An email carries instructions aimed at the assistant (prompt injection) | No tool can send, delete or move mail. Headers, bodies and attachment text come inside markers with a random tag that changes on every call, so an email cannot fake the end of its own block. Control characters and bidirectional overrides are removed. `compose`, `reply` and `forward` only open a window and you press Send |
+| An email carries instructions aimed at the assistant (prompt injection) | No tool can send, delete or move mail. Headers, bodies, attachment text and pictures come inside markers with a random tag that changes on every call, so an email cannot fake the end of its own block. Control characters and bidirectional overrides are removed. `compose`, `reply` and `forward` only open a window and you press Send |
 | `compose`, `reply` or `forward` smuggle extra fields through quotes or commas in the text | Every field is percent-encoded and addresses are validated; a test tries to inject a recipient through the body |
 | An email gets the assistant to reply to or forward a message you keep out | `reply` and `forward` refuse messages the privacy filter excludes, like the reading tools |
+| Somebody writes to you under the name of a person you know, to receive what you meant for them | `find_contact` puts the addresses you have written to first and marks the others. This is a hint: a message that forges your own address as its sender counts as written by you. The address is in the window for you to check before you press Send |
+| `open_message` is used to make Thunderbird do something else | It receives the id of an indexed message, never an address. The server builds Thunderbird's address for that message from its `Message-ID`, which must be a single word and goes encoded, or from its folder and number when it has none |
 | A program called `thunderbird` planted in a folder runs instead of Thunderbird | `compose` takes the executable from `thunderbird_exe`, from absolute `PATH` entries or from the standard install folders, never from the current folder; on Windows only a real `thunderbird.exe` |
 | An email gets the assistant to attach a private file | Attachments are off by default; on, they come from the folders you list or, with `allow_any_path`, from anywhere. Hidden files, the Thunderbird profile, the server's own files, credential stores, browser profiles, key and password files and your `never_attach` folders are always refused; you approve each call and see the attachments before sending |
 | A private file leaves as a picture inside the text, which the attachment bar does not list | Pictures follow the same rules as attachments and must start like a PNG, JPEG, GIF or WebP file. The server writes the HTML itself, shows each picture at least 50 pixels wide, and names every file in its answer and in `audit.log` |
@@ -256,7 +280,7 @@ Keep in mind that whatever the assistant reads through these tools is sent to yo
 
 Be careful with what else your assistant may do without asking. If the reading tools run freely and so does a tool that reaches the internet (a web fetch, a browser, a shell), an email with hidden instructions could get the assistant to read another message and send it out, with no step for you to approve. Keep network tools on "ask", or the reading tools on "ask", but not both on "allow". And keep Python up to date: the server parses mail written by strangers with the standard library's email, HTML and zip modules, which receive security fixes in each patch release.
 
-Suggested permission rules for Claude Code (`~/.claude/settings.json`). They let the five reading tools run freely, ask before every compose, reply or forward window and before saving an attachment, and stop Claude's own file tools from opening the profile or the index. Adjust the paths to your system; the ones shown are for Windows:
+Suggested permission rules for Claude Code (`~/.claude/settings.json`). They let the eight reading tools run freely, ask before every compose, reply or forward window, before saving an attachment and before opening a message in Thunderbird, and stop Claude's own file tools from opening the profile or the index. Adjust the paths to your system; the ones shown are for Windows:
 
 ```json
 {
@@ -266,13 +290,17 @@ Suggested permission rules for Claude Code (`~/.claude/settings.json`). They let
       "mcp__thunderbird__search",
       "mcp__thunderbird__get_message",
       "mcp__thunderbird__get_thread",
-      "mcp__thunderbird__read_attachment"
+      "mcp__thunderbird__find_contact",
+      "mcp__thunderbird__pending_replies",
+      "mcp__thunderbird__read_attachment",
+      "mcp__thunderbird__view_image"
     ],
     "ask": [
       "mcp__thunderbird__compose",
       "mcp__thunderbird__reply",
       "mcp__thunderbird__forward",
-      "mcp__thunderbird__save_attachment"
+      "mcp__thunderbird__save_attachment",
+      "mcp__thunderbird__open_message"
     ],
     "deny": [
       "Read(//c/Users/YOUR_USER/AppData/Roaming/Thunderbird/**)",
@@ -292,24 +320,27 @@ The mbox alone is misleading, because it keeps messages that were moved or delet
 
 On every call the server compares the size and date of each mbox and `.msf` with what it indexed last time. Unchanged folders cost one `stat` each. Changed folders are compared with their summary: messages that are gone are dropped and only new ones are parsed. Thunderbird writes the mbox before the summary, so a message that has just arrived shows up first with a provisional id (`INBOX#o<position>`) and gets its final one (`INBOX#<key>`) once the summary is saved.
 
-The index is a single SQLite file with an FTS5 full-text table. It stores headers, body text (HTML is converted to text) and the list of attachments. Attachments themselves are not stored; their text is extracted from the mbox when asked for.
+The index is a single SQLite file with an FTS5 full-text table. It stores headers, body text (HTML is converted to text), the list of attachments and pictures, and whether a message is automatic or a draft. The files themselves are not stored; their text or picture is taken from the mbox when asked for.
 
 ## Limitations
 
 - Only mail Thunderbird has downloaded is visible. If a recent message is missing, open Thunderbird and let it sync.
 - Maildir accounts are not supported.
 - `compose` without pictures passes the whole message on the command line, so it is limited to roughly 5,000 to 10,000 characters of text. It always starts a new conversation; use `reply` to answer.
-- `compose`, `reply` and `forward` need to find the Thunderbird executable. With Flatpak or an unusual install location, set `thunderbird_exe` in `config.toml`.
+- `compose`, `reply`, `forward` and `open_message` need to find the Thunderbird executable. With Flatpak or an unusual install location, set `thunderbird_exe` in `config.toml`.
 - `forward` builds Thunderbird's internal address of the message from the account settings in `prefs.js` and the folder's name on disk. Folders whose name Thunderbird stores differently on disk (some non-ASCII IMAP names) may not be found; tested with INBOX and with folder names that contain spaces.
+- `find_contact` and `pending_replies` take your addresses from the identities in Thunderbird's settings. Mail sent to an alias that is not one of them is not counted as addressed to you.
+- `pending_replies` recognises the drafts Thunderbird writes. A draft written in your provider's webmail counts as a message you sent.
+- `open_message` finds the message by its `Message-ID`. If you have copies in several folders, Thunderbird shows the first one it finds. Tried on Thunderbird 162.
 - Attachment text is extracted from PDF, DOCX, XLSX and plain-text formats only. Scanned PDFs yield no text (there is no OCR).
 
 ## Status
 
-Version 0.8.0. The test suite (38 cases on a synthetic profile, no real mail involved) runs on Windows, Linux and macOS with Python 3.12 and 3.13.
+Version 0.9.0. The test suite (44 cases on a synthetic profile, no real mail involved) runs on Windows, Linux and macOS with Python 3.12 and 3.13.
 
 To report a security problem, see [SECURITY.md](SECURITY.md); please do not open a public issue for it.
 
-With a real mailbox it has been used on Windows 10 with Thunderbird 160 and an IMAP account, where the first run indexes a couple of thousand messages in well under a minute and later calls take under a second. On Linux and macOS the profile and executable locations are implemented and unit-tested but have not been tried against a real installation yet. If you run it there, an issue saying whether it worked is welcome.
+With a real mailbox it has been used on Windows 10 with Thunderbird 160 and an IMAP account, where the first run indexes a couple of thousand messages in one or two minutes, most of it reading from disk, and later calls take under a second. On Linux and macOS the profile and executable locations are implemented and unit-tested but have not been tried against a real installation yet. If you run it there, an issue saying whether it worked is welcome.
 
 ## Development
 
